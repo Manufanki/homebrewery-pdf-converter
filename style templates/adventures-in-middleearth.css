@@ -1,0 +1,180 @@
+/* Adventures in Middleearth, based on the Erebor Adventures reference. */
+@font-face {
+  font-family: 'Libra BT';
+  src: local('Libra BT'), url('/staticFonts/Libra%20BT.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Alois Light';
+  src: local('Alois Light'), url('/staticFonts/Alois%20Light%20Regular.otf') format('opentype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Alois Light';
+  src: local('Alois Heavy'), url('/staticFonts/Alois%20Heavy%20Regular.otf') format('opentype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'aaaor';
+  src: local('aaaor'), url('/staticFonts/aaaor.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Tolkienesque';
+  src: local('Tolkienesque'), url('/staticFonts/Tolkienesque.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+:root {
+  --HB_Color_Background: #F4EFE3;
+  --HB_Color_Accent: #E6DFCE;
+  --HB_Color_HeaderUnderline: #9E8A63;
+  --HB_Color_HorizontalRule: #A51E22;
+  --HB_Color_HeaderText: #A51E22;
+  --HB_Color_MonsterStatBackground: #EDE6D4;
+  --HB_Color_CaptionText: #5C4E38;
+  --HB_Color_WatercolorStain: #B5A483;
+  --HB_Color_Footnotes: #A51E22;
+  --Erebor_Text_Ink: #000000;
+  --Erebor_Gold_Border: #9E8A63;
+  --Erebor_Crimson: #A51E22;
+}
+.page {
+  color: var(--Erebor_Text_Ink);
+  font-family: 'Alois Light', sans-serif;
+  font-size: 10pt;
+  line-height: 1.32em;
+}
+.page p { font-size: 10pt; line-height: 1.32em; text-align: justify; }
+.page h1, .page h2, .page h3, .page h4 {
+  font-family: 'MrEavesRemake', 'Cinzel', Georgia, serif;
+  color: var(--Erebor_Crimson);
+  letter-spacing: 0;
+}
+.page h1 {
+  font-family: 'Libra BT', serif;
+  font-weight: 400;
+  -webkit-column-span: none;
+  column-span: none;
+  text-align: center;
+  font-size: 32pt;
+  text-transform: uppercase;
+  border-bottom: 2px solid var(--Erebor_Gold_Border);
+  padding-bottom: 0.12cm;
+  margin-bottom: 0.35cm;
+}
+.page h2 {
+  font-family: 'aaaor', serif;
+  font-weight: 400;
+  font-size: 14pt;
+  color: var(--Erebor_Crimson);
+  margin-top: 0.28cm;
+  margin-bottom: 0.1cm;
+}
+.page h3 {
+  font-family: 'aaaor', serif;
+  font-weight: 400;
+  font-size: 0.44cm;
+  color: var(--Erebor_Text_Ink);
+  border-bottom: 1.5px solid var(--Erebor_Gold_Border);
+  padding-bottom: 0.04cm;
+  margin-top: 0.24cm;
+}
+.page h4 {
+  font-family: 'Alois Light', sans-serif;
+  font-size: 12pt;
+  font-variant: normal;
+  text-transform: none;
+  color: var(--Erebor_Text_Ink);
+  margin-top: 0.2cm;
+}
+.page h5 {
+  font-family: 'Alois Light', sans-serif;
+  font-size: 12pt;
+  font-variant: normal;
+  text-transform: none;
+  color: var(--Erebor_Crimson);
+  letter-spacing: 0;
+}
+.page h1 + p::first-letter, .page p.drop-cap::first-letter {
+  float: none;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  padding: 0;
+  margin: 0;
+  color: var(--Erebor_Text_Ink);
+  background: none;
+}
+.page h1 + p::first-line { font-variant: normal; }
+.page .note, .page .note :is(p, dl, ul, ol, li, h1, h2, h3, h4, h5, h6) {
+  font-family: 'Tolkienesque', serif;
+}
+.page .descriptive, .page table, .page .monster {
+  font-family: 'Alois Light', sans-serif;
+  font-size: 10pt;
+}
+.page .note { font-size: 10pt; }
+.page .note, .page .descriptive {
+  background-color: #EAE1CD;
+  border: 1.5px solid var(--Erebor_Gold_Border);
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 2px #F6F2E8, 0 2px 6px rgba(35, 31, 32, 0.18);
+  padding: 0.24cm 0.3cm;
+  margin-top: 0.3cm;
+  margin-bottom: 0.35cm;
+}
+.page .note h5, .page .descriptive h5 {
+  color: var(--Erebor_Crimson);
+  font-size: 12pt;
+  font-variant: normal;
+  text-transform: none;
+  border-bottom: 1px solid var(--Erebor_Gold_Border);
+  padding-bottom: 2px;
+  margin-bottom: 0.14cm;
+}
+.page .note :is(h1, h2, h3, h4, h6) { font-size: 14pt; }
+.page .quote { border-left: 2.5px solid var(--Erebor_Gold_Border); padding-left: 0.28cm; }
+.page .quote, .page .quote p, .page .quote .attribution, .page .quote p::first-line {
+  font-family: 'Alois Light', sans-serif;
+  font-style: italic;
+  font-variant: normal;
+  color: var(--Erebor_Crimson);
+}
+.page .monster.frame {
+  background-color: #EDE5D2;
+  border: 2px solid var(--Erebor_Gold_Border);
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 2px #F7F3EA, 0 2px 8px rgba(35, 31, 32, 0.22);
+  padding: 0.25cm 0.3cm;
+}
+.page .monster h2 { font-family: 'aaaor', serif; color: var(--Erebor_Crimson); font-size: 14pt; letter-spacing: 0; }
+.page .monster h3 {
+  font-family: 'aaaor', serif;
+  color: var(--Erebor_Text_Ink);
+  font-size: 0.42cm;
+  border-bottom: 1.5px solid var(--Erebor_Crimson);
+  padding-bottom: 2px;
+  margin-top: 0.22cm;
+}
+.page .monster hr + table:first-of-type {
+  background-color: rgba(165, 30, 34, 0.06);
+  border-top: 1px solid var(--Erebor_Gold_Border);
+  border-bottom: 1px solid var(--Erebor_Gold_Border);
+  margin: 0.1cm 0;
+  color: var(--Erebor_Text_Ink);
+}
+.page .monster hr + table:first-of-type th { color: var(--Erebor_Crimson); font-weight: 800; padding-top: 2px; }
+.page .monster hr + table:first-of-type td { padding-bottom: 2px; }
+.page table thead th { color: var(--Erebor_Crimson); border-bottom: 1.5px solid var(--Erebor_Gold_Border); padding: 3px 4px; }
+.page table tbody tr:nth-child(odd) { background-color: rgba(214, 201, 174, 0.45); }
+.page table tbody td { padding: 2px 4px; }

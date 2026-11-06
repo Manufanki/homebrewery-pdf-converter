@@ -1,0 +1,1177 @@
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import threading
+import time
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import pymupdf as fitz
+from dotenv import load_dotenv
+from google import genai
+
+from .cli import (
+    EXIT_CANCELLED,
+    EXIT_TOKEN_LIMIT_PAUSED,
+    MARKDOWN_DIR,
+    ROOT,
+    _find_saved_states,
+    console_log,
+    process_pdf,
+    atomic_write,
+    extract_artwork_pdf,
+)
+from .converter import normalize_model_name, MODEL_OPTIONS, DEFAULT_MODEL
+from .templates import build_frontmatter, list_templates, template_id as resolve_template_id
+
+
+def _encode_homebrewery_id(filename: str) -> str:
+    raw = base64.urlsafe_b64encode(filename.encode("utf-8")).decode("ascii")
+    return raw.rstrip("=")
+
+
+def homebrewery_url() -> str:
+    return os.getenv("HOMEBREWERY_URL", "http://localhost:8000").rstrip("/")
+
+
+def list_pdf_catalog(pdf_dir: Path | None = None) -> list[dict[str, Any]]:
+    target_dir = pdf_dir or (ROOT / "pdf")
+    if not target_dir.is_dir():
+        return []
+    catalog: list[dict[str, Any]] = []
+    for candidate in sorted(target_dir.glob("*.pdf")):
+        size_mb = round(candidate.stat().st_size / (1024 * 1024), 2)
+        try:
+            with fitz.open(candidate) as doc:
+                pages = doc.page_count
+        except Exception:
+            pages = 0
+        catalog.append(
+            {
+                "name": candidate.name,
+                "path": str(candidate.resolve()),
+                "pages": pages,
+                "size_mb": size_mb,
+            }
+        )
+    return catalog
+
+
+def list_markdown_outputs(md_dir: Path | None = None) -> list[dict[str, Any]]:
+    target_dir = md_dir or MARKDOWN_DIR
+    if not target_dir.is_dir():
+        return []
+    outputs: list[dict[str, Any]] = []
+    for md_file in sorted(target_dir.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True):
+        edit_id = _encode_homebrewery_id(md_file.name)
+        text = md_file.read_text(encoding="utf-8", errors="replace")
+        has_erebor = "--Erebor_Crimson" in text or "styleTemplate: 'adventures-in-middleearth'" in text or "styleTemplate: adventures-in-middleearth" in text
+        outputs.append(
+            {
+                "name": md_file.name,
+                "size_kb": round(md_file.stat().st_size / 1024, 1),
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(md_file.stat().st_mtime)),
+                "edit_url": f"{homebrewery_url()}/edit/{edit_id}",
+                "share_url": f"{homebrewery_url()}/share/{edit_id}",
+                "has_erebor_theme": has_erebor,
+            }
+        )
+    return outputs
+
+
+def apply_template_to_markdown_file(md_path: Path, template_id: str = "erebor") -> None:
+  selected = resolve_template_id(template_id)
+  source = md_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+  frontmatter = build_frontmatter(md_path.stem, template=selected)
+  if source.startswith("```metadata\n"):
+    header, separator, body = source.partition("\n```\n\n")
+    if not separator:
+      raise ValueError("Unclosed Markdown metadata block.")
+    lines = [line for line in header.splitlines()[1:] if not line.startswith("styleTemplate:")]
+    lines.append(f"styleTemplate: '{selected}'")
+    frontmatter = "```metadata\n" + "\n".join(lines) + "\n```\n\n"
+    source = body
+  if source.startswith("```css\n"):
+    header, separator, source = source.partition("\n```\n\n")
+    if not separator:
+      raise ValueError("Unclosed Markdown CSS block.")
+  atomic_write(md_path, frontmatter + source)
+
+
+class ConversionJobManager:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancel_requested = False
+        self._thread: threading.Thread | None = None
+        self._state: dict[str, Any] = {
+            "running": False,
+            "status": "idle",
+            "pdf_name": "",
+            "mode": "translate",
+            "template": "adventures-in-middleearth",
+            "model": os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
+            "completed_batches": 0,
+            "total_batches": 0,
+            "percent": 0,
+            "current_pages": "",
+            "total_tokens": 0,
+            "output_file": "",
+            "edit_url": "",
+            "last_error": "",
+            "job_type": "conversion",
+            "asset_directory": "",
+            "artwork_count": 0,
+            "logs": [],
+        }
+
+    def get_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._state, logs=list(self._state["logs"][-200:]))
+
+    def request_cancel(self) -> bool:
+        with self._lock:
+            if not self._state["running"]:
+                return False
+            self._cancel_requested = True
+            self._state["status"] = "pausing"
+            return True
+
+    def is_cancel_requested(self) -> bool:
+        with self._lock:
+            return self._cancel_requested
+
+    def _on_progress(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            evt_type = event.get("type")
+            if evt_type == "log":
+                timestamp = time.strftime("%H:%M:%S")
+                lvl = event.get("level", "INFO")
+                msg = event.get("message", "")
+                self._state["logs"].append(f"[{timestamp}] [{lvl}] {msg}")
+                if len(self._state["logs"]) > 300:
+                    self._state["logs"] = self._state["logs"][-300:]
+            elif evt_type == "progress":
+                done = int(event.get("completed_batches", self._state["completed_batches"]))
+                total = int(event.get("total_batches", self._state["total_batches"]))
+                pct = round((done / total) * 100) if total > 0 else 0
+                self._state["completed_batches"] = done
+                self._state["total_batches"] = total
+                self._state["percent"] = pct
+                self._state["status"] = event.get("status", self._state["status"])
+                if "current_pages" in event:
+                    self._state["current_pages"] = event["current_pages"]
+                if "total_tokens" in event:
+                    self._state["total_tokens"] = event["total_tokens"]
+                if "model" in event:
+                  self._state["model"] = event["model"]
+                if "message" in event:
+                  self._state["last_error"] = event["message"]
+                elif event.get("status") in {"translating", "completed"}:
+                  self._state["last_error"] = ""
+                for key in ("asset_directory", "artwork_count"):
+                  if key in event:
+                    self._state[key] = event[key]
+                if event.get("output_file"):
+                    out_name = event["output_file"]
+                    self._state["output_file"] = out_name
+                    self._state["edit_url"] = f"{homebrewery_url()}/edit/{_encode_homebrewery_id(out_name)}"
+
+    def start_job(self, payload: dict[str, Any]) -> tuple[bool, str]:
+        with self._lock:
+            if self._state["running"]:
+                return False, "A conversion job is already running."
+
+            load_dotenv(ROOT / ".env")
+            job_type = str(payload.get("job_type", "conversion"))
+            if job_type not in {"conversion", "artwork"}:
+              return False, "Invalid job type."
+            api_key = os.getenv("GEMINI_API_KEY")
+            if not api_key and job_type == "conversion":
+                return False, "GEMINI_API_KEY is not set in .env."
+
+            pdf_name = str(payload.get("pdf", "")).strip()
+            pdf_path = Path(pdf_name)
+            if not pdf_path.is_Absolute() if hasattr(pdf_path, "is_Absolute") else not pdf_path.is_absolute():
+                pdf_path = ROOT / "pdf" / pdf_name
+            if not pdf_path.is_file():
+                return False, f"PDF file not found: {pdf_name}"
+
+            mode = str(payload.get("mode", "translate") or "translate")
+            target_lang = str(payload.get("target_lang", "German") or "German")
+            pages = str(payload.get("pages", "") or "").strip() or None
+            batch_size = max(1, int(payload.get("batch_size", 3) or 3))
+            dpi = max(72, min(300, int(payload.get("dpi", 140) or 140)))
+            raw_model = str(payload.get("model", os.getenv("GEMINI_MODEL", DEFAULT_MODEL))).strip()
+            model = normalize_model_name(raw_model)
+            template = str(payload.get("template", "adventures-in-middleearth") or "adventures-in-middleearth").strip()
+            extract_images = bool(payload.get("extract_images", True))
+            use_softmask = bool(payload.get("use_softmask", True))
+            cache_mode = str(payload.get("cache_mode", "resume") or "resume")
+            token_limit = max(0, int(payload.get("token_limit", 0) or 0))
+
+            self._cancel_requested = False
+            self._state.update(
+                {
+                    "running": True,
+                    "status": "starting",
+                    "pdf_name": pdf_path.name,
+                    "mode": mode,
+                    "template": template,
+                    "model": model,
+                    "completed_batches": 0,
+                    "total_batches": 0,
+                    "percent": 0,
+                    "current_pages": pages or "all",
+                    "total_tokens": 0,
+                    "output_file": "",
+                    "edit_url": "",
+                    "last_error": "",
+                    "logs": [],
+                    "job_type": job_type,
+                    "asset_directory": "",
+                    "artwork_count": 0,
+                }
+            )
+
+            args = argparse.Namespace(
+                pdf=pdf_path,
+                all=False,
+                interactive=False,
+                mode=mode,
+                target_lang=target_lang,
+                pages=pages,
+                extract_images=extract_images,
+                use_softmask=use_softmask,
+                batch_size=batch_size,
+                model=model,
+                dpi=dpi,
+                template=template if template != "none" else None,
+                token_limit=token_limit,
+                resume=(cache_mode == "resume"),
+                force=(cache_mode == "force"),
+            )
+
+            def worker() -> None:
+                try:
+                    if job_type == "artwork":
+                        code = extract_artwork_pdf(pdf_path, args, self._on_progress, self.is_cancel_requested)
+                    else:
+                        client = genai.Client(api_key=api_key)
+                        try:
+                            code = process_pdf(
+                                pdf_path, args, client, model, batch_size, dpi,
+                                progress_callback=self._on_progress, cancel_check=self.is_cancel_requested,
+                            )
+                        finally:
+                            client.close()
+                    with self._lock:
+                        self._state["running"] = False
+                        if code == 0:
+                            self._state["status"] = "completed"
+                            self._state["percent"] = 100
+                        elif code == EXIT_TOKEN_LIMIT_PAUSED:
+                          if not self._state["status"].startswith("paused_"):
+                            self._state["status"] = "paused_quota"
+                        elif code == EXIT_CANCELLED:
+                            self._state["status"] = "paused_user"
+                        else:
+                            self._state["status"] = "completed_with_warnings"
+                            self._state["percent"] = 100
+                except Exception as exc:
+                    with self._lock:
+                        self._state["running"] = False
+                        self._state["status"] = "failed"
+                        self._state["last_error"] = str(exc)
+                        timestamp = time.strftime("%H:%M:%S")
+                        self._state["logs"].append(f"[{timestamp}] [ERROR] {exc}")
+
+            self._thread = threading.Thread(target=worker, daemon=True)
+            self._thread.start()
+            return True, "Conversion started."
+
+
+JOB_MANAGER = ConversionJobManager()
+
+
+DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Erebor & D&D PDF → German Homebrewery Studio</title>
+<style>
+  :root {
+    --bg-dark: #1A1612;
+    --parchment: #F4EFE3;
+    --parchment-card: #EDE5D2;
+    --parchment-input: #FAF6EC;
+    --crimson: #A51E22;
+    --crimson-dark: #7A1417;
+    --gold: #9E8A63;
+    --gold-light: #C8B58B;
+    --ink: #231F20;
+    --ink-muted: #5C4E38;
+    --green: #1E6B3A;
+    --amber: #B26B00;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at top, #2C241D 0%, #14110E 100%);
+    color: var(--ink);
+    font-family: 'Georgia', 'Book Antiqua', serif;
+    min-height: 100vh;
+  }
+  header {
+    background: linear-gradient(90deg, #1E1813 0%, #2D1F18 50%, #1E1813 100%);
+    border-bottom: 2px solid var(--gold);
+    padding: 18px 32px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--parchment);
+    box-shadow: 0 4px 16px rgba(0,0,0,0.45);
+  }
+  header h1 {
+    margin: 0;
+    font-size: 1.5rem;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: #F4EFE3;
+  }
+  header h1 span {
+    color: #E05256;
+  }
+  header .subtitle {
+    font-size: 0.88rem;
+    color: var(--gold-light);
+    margin-top: 4px;
+  }
+  .header-links a {
+    display: inline-block;
+    text-decoration: none;
+    background: var(--crimson);
+    color: #FFF;
+    padding: 9px 16px;
+    border-radius: 4px;
+    border: 1px solid var(--gold);
+    font-weight: bold;
+    font-size: 0.9rem;
+    transition: background 0.15s;
+  }
+  .header-links a:hover {
+    background: var(--crimson-dark);
+  }
+  .container {
+    max-width: 1320px;
+    margin: 24px auto;
+    padding: 0 20px;
+    display: grid;
+    grid-template-columns: 440px 1fr;
+    gap: 24px;
+  }
+  @media (max-width: 980px) {
+    .container { grid-template-columns: 1fr; }
+  }
+  .card {
+    min-width: 0;
+    background: var(--parchment);
+    border: 2px solid var(--gold);
+    border-radius: 4px;
+    box-shadow: inset 0 0 0 2px #F9F6EE, 0 8px 24px rgba(0,0,0,0.4);
+    padding: 20px 22px;
+  }
+  .card h2 {
+    margin: 0 0 14px 0;
+    color: var(--crimson);
+    font-size: 1.18rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    border-bottom: 1.5px solid var(--gold);
+    padding-bottom: 6px;
+  }
+  .form-group {
+    margin-bottom: 14px;
+  }
+  .form-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 12px;
+  }
+  label {
+    display: block;
+    font-weight: bold;
+    font-size: 0.86rem;
+    color: var(--ink);
+    margin-bottom: 5px;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+  }
+  select, input[type="text"], input[type="number"] {
+    width: 100%;
+    padding: 8px 10px;
+    background: var(--parchment-input);
+    border: 1px solid var(--gold);
+    border-radius: 3px;
+    font-family: inherit;
+    font-size: 0.95rem;
+    color: var(--ink);
+  }
+  .hint {
+    font-size: 0.78rem;
+    color: var(--ink-muted);
+    margin-top: 3px;
+  }
+  .quick-pages {
+    display: flex;
+    gap: 6px;
+    margin-top: 6px;
+    flex-wrap: wrap;
+  }
+  .quick-pages button {
+    background: var(--parchment-card);
+    border: 1px solid var(--gold);
+    color: var(--ink);
+    font-size: 0.75rem;
+    padding: 3px 8px;
+    border-radius: 3px;
+    cursor: pointer;
+  }
+  .quick-pages button:hover {
+    background: var(--gold-light);
+  }
+  .checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 12px 0;
+    font-size: 0.92rem;
+  }
+  .btn-row {
+    display: flex;
+    gap: 10px;
+    margin-top: 16px;
+  }
+  .btn-primary {
+    flex: 1;
+    background: var(--crimson);
+    color: #FFF;
+    border: 1px solid #590D10;
+    padding: 11px 16px;
+    font-size: 0.98rem;
+    font-weight: bold;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    border-radius: 3px;
+    cursor: pointer;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--crimson-dark);
+  }
+  .btn-primary:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .btn-secondary {
+    background: var(--parchment-card);
+    color: var(--ink);
+    border: 1px solid var(--gold);
+    padding: 10px 14px;
+    font-weight: bold;
+    border-radius: 3px;
+    cursor: pointer;
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background: var(--gold-light);
+  }
+  .progress-box {
+    background: var(--parchment-card);
+    border: 1.5px solid var(--gold);
+    padding: 16px;
+    border-radius: 4px;
+    margin-bottom: 18px;
+  }
+  .progress-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 8px;
+    font-weight: bold;
+  }
+  .status-badge {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 12px;
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    background: #D9D0BE;
+    color: var(--ink);
+  }
+  .status-badge.running { background: var(--crimson); color: #FFF; }
+  .status-badge.completed { background: var(--green); color: #FFF; }
+  .status-badge.paused { background: var(--amber); color: #FFF; }
+  .progress-bar-outer {
+    width: 100%;
+    height: 22px;
+    background: #D8CEB8;
+    border: 1px solid var(--gold);
+    border-radius: 3px;
+    overflow: hidden;
+    position: relative;
+  }
+  .progress-bar-inner {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #7A1417 0%, #A51E22 50%, #C83A3E 100%);
+    transition: width 0.35s ease;
+  }
+  .progress-bar-label {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.8rem;
+    font-weight: bold;
+    color: var(--ink);
+    text-shadow: 0 0 4px rgba(255,255,255,0.8);
+  }
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+    margin-top: 12px;
+    font-size: 0.84rem;
+  }
+  .metric-card {
+    background: var(--parchment);
+    border: 1px solid var(--gold);
+    padding: 8px 10px;
+    border-radius: 3px;
+  }
+  .metric-card .k {
+    color: var(--ink-muted);
+    font-size: 0.74rem;
+    text-transform: uppercase;
+  }
+  .metric-card .v {
+    font-weight: bold;
+    font-size: 0.96rem;
+    margin-top: 2px;
+  }
+  .log-console {
+    background: #181410;
+    color: #E8DFCA;
+    font-family: 'Consolas', 'Courier New', monospace;
+    font-size: 0.82rem;
+    line-height: 1.45;
+    height: 270px;
+    overflow-y: auto;
+    padding: 12px;
+    border: 1.5px solid var(--gold);
+    border-radius: 3px;
+    white-space: pre-wrap;
+  }
+  #artworkResult { overflow-wrap: anywhere; margin-top: 8px; }
+  @media (max-width: 540px) {
+    header { padding: 12px; flex-wrap: wrap; gap: 12px; }
+    .container { padding: 0 10px; grid-template-columns: minmax(0, 1fr); }
+    .form-row { grid-template-columns: 1fr; }
+    .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .btn-row { flex-wrap: wrap; }
+    .files-table { table-layout: fixed; }
+    .files-table th, .files-table td { overflow-wrap: anywhere; }
+    .files-table .action-link, .files-table .action-btn { max-width: 100%; overflow-wrap: anywhere; }
+    .progress-header { flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere; }
+  }
+  .files-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.88rem;
+    margin-top: 8px;
+  }
+  .files-table th {
+    text-align: left;
+    color: var(--crimson);
+    border-bottom: 1.5px solid var(--gold);
+    padding: 6px 8px;
+    text-transform: uppercase;
+    font-size: 0.78rem;
+  }
+  .files-table td {
+    padding: 7px 8px;
+    border-bottom: 1px solid #DED4BE;
+  }
+  .files-table tr:nth-child(odd) td {
+    background: rgba(214, 201, 174, 0.35);
+  }
+  .action-link {
+    display: inline-block;
+    text-decoration: none;
+    background: var(--crimson);
+    color: #FFF;
+    padding: 4px 9px;
+    border-radius: 3px;
+    font-size: 0.78rem;
+    font-weight: bold;
+    margin-right: 4px;
+  }
+  .action-btn {
+    background: var(--parchment-card);
+    border: 1px solid var(--gold);
+    color: var(--ink);
+    padding: 4px 8px;
+    border-radius: 3px;
+    font-size: 0.76rem;
+    cursor: pointer;
+  }
+  .action-btn:hover {
+    background: var(--gold-light);
+  }
+  .saved-banner {
+    background: #EFE4C8;
+    border: 1px solid var(--amber);
+    padding: 10px 12px;
+    border-radius: 3px;
+    margin-bottom: 14px;
+    font-size: 0.85rem;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1><span>Erebor</span> &amp; D&amp;D PDF Translator Studio</h1>
+    <div class="subtitle">English → German D&amp;D 5e / Adventures in Middle-earth Converter &bull; Homebrewery V3</div>
+  </div>
+  <div class="header-links">
+    <a href="http://localhost:8000/files" target="_blank" rel="noopener">Open Local Homebrewery Server (:8000)</a>
+  </div>
+</header>
+
+<div class="container">
+  <!-- Left Column: Configuration & Job Launcher -->
+  <div class="card">
+    <h2>1. Select PDF &amp; Page Range</h2>
+    <div id="savedSessionsBox"></div>
+
+    <div class="form-group">
+      <label for="pdfSelect">Source PDF Book</label>
+      <select id="pdfSelect"></select>
+      <div class="hint" id="pdfMetaHint">Select a PDF from the workspace pdf/ folder.</div>
+    </div>
+
+    <div class="form-row">
+      <div class="form-group">
+        <label for="startPage">From Page</label>
+        <input type="number" id="startPage" min="1" value="1" />
+      </div>
+      <div class="form-group">
+        <label for="endPage">To Page</label>
+        <input type="number" id="endPage" min="1" value="5" />
+      </div>
+    </div>
+    <div class="quick-pages">
+      <button type="button" onclick="setQuickPages(1, 5)">Pages 1–5 (Pilot)</button>
+      <button type="button" onclick="setQuickPages(1, 15)">Pages 1–15</button>
+      <button type="button" onclick="setAllPages()">All Pages</button>
+    </div>
+
+    <h2 style="margin-top:20px;">2. Translation &amp; Design Template</h2>
+    <div class="form-row">
+      <div class="form-group">
+        <label for="modeSelect">Operation Mode</label>
+        <select id="modeSelect">
+          <option value="translate">Translate &amp; Convert (EN → DE)</option>
+          <option value="convert">Convert Only (Keep Original Language)</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="targetLang">Target Language</label>
+        <input type="text" id="targetLang" value="German" />
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label for="templateSelect">Visual Design Template</label>
+      <select id="templateSelect">
+        <option value="adventures-in-middleearth">Adventures in Middleearth</option>
+        <option value="phb">Standard D&amp;D 5e PHB</option>
+      </select>
+      <div class="hint">Shared CSS template</div>
+    </div>
+
+    <div class="form-row">
+      <div class="form-group">
+        <label for="modelSelect">Primary Gemini Model</label>
+        <select id="modelSelect">
+          <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="batchSize">Pages per Batch</label>
+        <input type="number" id="batchSize" min="1" max="10" value="3" />
+      </div>
+    </div>
+
+    <div class="form-row">
+      <div class="form-group">
+        <label for="cacheMode">Checkpoint Cache</label>
+        <select id="cacheMode">
+          <option value="resume">Resume / Reuse Cached Batches</option>
+          <option value="force">Force Re-translate Selected Pages</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="dpiInput">Snapshot DPI</label>
+        <input type="number" id="dpiInput" min="72" max="300" value="140" />
+      </div>
+    </div>
+
+    <h2 style="margin-top:20px;">3. Artwork</h2>
+    <div class="checkbox-row">
+      <input type="checkbox" id="extractImages" checked />
+      <label for="extractImages" style="margin:0;text-transform:none;">Include artwork in conversion</label>
+    </div>
+    <div class="checkbox-row">
+      <input type="checkbox" id="useSoftmask" checked />
+      <label for="useSoftmask" style="margin:0;text-transform:none;">Soft-mask transparency</label>
+    </div>
+    <div class="btn-row">
+      <button class="btn-secondary" id="extractArtworkBtn" onclick="startConversion('artwork')">Extract Artworks</button>
+    </div>
+
+    <div class="btn-row">
+      <button class="btn-primary" id="startBtn" onclick="startConversion()">Start Conversion</button>
+      <button class="btn-secondary" id="pauseBtn" onclick="pauseConversion()" disabled>Pause</button>
+    </div>
+  </div>
+
+  <!-- Right Column: Live Progress Bar, Telemetry & Generated Brews -->
+  <div>
+    <div class="card" style="margin-bottom:24px;">
+      <h2>Live Conversion Progress</h2>
+      <div class="progress-box">
+        <div class="progress-header">
+          <span id="jobTitle">Ready to convert</span>
+          <span class="status-badge" id="statusBadge">IDLE</span>
+        </div>
+        <div class="progress-bar-outer">
+          <div class="progress-bar-inner" id="progressBar"></div>
+          <div class="progress-bar-label" id="progressLabel">0% (0 / 0 batches)</div>
+        </div>
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <div class="k">Current Pages</div>
+            <div class="v" id="metricPages">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Batches Done</div>
+            <div class="v" id="metricBatches">0 / 0</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Tokens Used</div>
+            <div class="v" id="metricTokens">0</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Preview in Homebrewery</div>
+            <div class="v" id="metricLink">—</div>
+          </div>
+        </div>
+      </div>
+
+      <label>Live Pipeline &amp; 503 Auto-Fallback Log</label>
+      <div class="log-console" id="logConsole">Waiting for conversion job...</div>
+      <div id="artworkResult" role="status"></div>
+    </div>
+
+    <div class="card">
+      <h2>Generated Homebrewery Markdown Files</h2>
+      <div class="hint">Click <strong>Open in Homebrewery</strong> to view or print your translated book, or <strong>Apply Adventures in Middleearth Theme</strong> to upgrade any existing Markdown file with the Adventures in Middleearth CSS template.</div>
+      <table class="files-table">
+        <thead>
+          <tr>
+            <th>Markdown File</th>
+            <th>Style</th>
+            <th>Size</th>
+            <th>Updated</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="filesTableBody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+let pdfCatalog = [];
+let modelsLoaded = false;
+
+async function fetchCatalog() {
+  const res = await fetch('/api/catalog');
+  const data = await res.json();
+  pdfCatalog = data.pdfs || [];
+  const sel = document.getElementById('pdfSelect');
+  sel.innerHTML = '';
+  for (const item of pdfCatalog) {
+    const opt = document.createElement('option');
+    opt.value = item.name;
+    opt.textContent = `${item.name} (${item.pages} pages, ${item.size_mb} MB)`;
+    if (item.name.toLowerCase().includes('erebor')) {
+      opt.selected = true;
+    }
+    sel.appendChild(opt);
+  }
+  updatePdfBounds();
+  const templateSelect = document.getElementById('templateSelect');
+  const previousTemplate = templateSelect.value;
+  templateSelect.replaceChildren();
+  for (const template of data.templates || []) {
+    const option = document.createElement('option');
+    option.value = template.id;
+    option.textContent = template.name;
+    templateSelect.appendChild(option);
+  }
+  if ([...templateSelect.options].some(option => option.value === previousTemplate)) templateSelect.value = previousTemplate;
+  if (data.default_model) {
+    const modelSel = document.getElementById('modelSelect');
+    const previousModel = modelSel.value;
+    modelSel.replaceChildren();
+    for (const model of data.models || []) {
+      const option = document.createElement('option');
+      option.value = model.id;
+      option.textContent = model.name;
+      modelSel.appendChild(option);
+    }
+    if (![...modelSel.options].some(o => o.value === data.default_model)) {
+      const customOpt = document.createElement('option');
+      customOpt.value = data.default_model;
+      customOpt.textContent = `${data.default_model} (.env default)`;
+      modelSel.prepend(customOpt);
+    }
+    modelSel.value = modelsLoaded && [...modelSel.options].some(option => option.value === previousModel) ? previousModel : data.default_model;
+    modelsLoaded = true;
+  }
+  renderSavedSessions(data.saved_states || []);
+  renderOutputs(data.outputs || []);
+}
+
+function updatePdfBounds() {
+  const sel = document.getElementById('pdfSelect');
+  const found = pdfCatalog.find(p => p.name === sel.value);
+  if (found && found.pages > 0) {
+    document.getElementById('startPage').max = found.pages;
+    document.getElementById('endPage').max = found.pages;
+    document.getElementById('pdfMetaHint').textContent = `${found.name} has ${found.pages} total pages (${found.size_mb} MB).`;
+  }
+}
+
+document.getElementById('pdfSelect').addEventListener('change', updatePdfBounds);
+
+function setQuickPages(start, end) {
+  const sel = document.getElementById('pdfSelect');
+  const found = pdfCatalog.find(p => p.name === sel.value);
+  const maxP = found && found.pages ? found.pages : end;
+  document.getElementById('startPage').value = start;
+  document.getElementById('endPage').value = Math.min(end, maxP);
+}
+
+function setAllPages() {
+  const sel = document.getElementById('pdfSelect');
+  const found = pdfCatalog.find(p => p.name === sel.value);
+  if (found && found.pages) {
+    document.getElementById('startPage').value = 1;
+    document.getElementById('endPage').value = found.pages;
+  }
+}
+
+function renderSavedSessions(states) {
+  const box = document.getElementById('savedSessionsBox');
+  if (!states.length) {
+    box.innerHTML = '';
+    return;
+  }
+  const s = states[0];
+  box.innerHTML = `
+    <div class="saved-banner">
+      <strong>Paused Session Detected:</strong> ${s.pdf_name} (Pages ${s.selected_pages || 'all'}, ${s.completed_batches}/${s.total_batches} batches done, next page ${s.next_page || '?'}).
+      <button type="button" class="action-btn" style="margin-left:8px;" onclick='resumeSaved(${JSON.stringify(s)})'>Load &amp; Resume</button>
+    </div>
+  `;
+}
+
+function resumeSaved(s) {
+  document.getElementById('pdfSelect').value = s.pdf_name;
+  updatePdfBounds();
+  if (s.selected_pages && s.selected_pages.includes('-')) {
+    const [a, b] = s.selected_pages.split('-');
+    document.getElementById('startPage').value = parseInt(a, 10) || 1;
+    document.getElementById('endPage').value = parseInt(b, 10) || 5;
+  }
+  document.getElementById('modeSelect').value = s.mode || 'translate';
+  if (s.model && [...document.getElementById('modelSelect').options].some(option => option.value === s.model)) {
+    document.getElementById('modelSelect').value = s.model;
+  }
+  document.getElementById('extractImages').checked = s.extract_images !== false;
+  document.getElementById('useSoftmask').checked = s.use_softmask !== false;
+  if (s.batch_size) document.getElementById('batchSize').value = s.batch_size;
+  if (s.render_dpi) document.getElementById('dpiInput').value = s.render_dpi;
+  document.getElementById('cacheMode').value = 'resume';
+  startConversion();
+}
+
+function renderOutputs(outputs) {
+  const tbody = document.getElementById('filesTableBody');
+  tbody.innerHTML = '';
+  for (const out of outputs) {
+    const tr = document.createElement('tr');
+    const badge = out.has_erebor_theme
+      ? '<span style="color:#A51E22;font-weight:bold;">Adventures in Middleearth</span>'
+      : '<span style="color:#5C4E38;">Standard 5ePHB</span>';
+    tr.innerHTML = `
+      <td><strong>${out.name}</strong></td>
+      <td>${badge}</td>
+      <td>${out.size_kb} KB</td>
+      <td>${out.updated_at}</td>
+      <td>
+        <a class="action-link" href="${out.edit_url}" target="_blank" rel="noopener">Open in Homebrewery</a>
+        <button class="action-btn" onclick="applyErebor('${out.name}')">Apply Adventures in Middleearth</button>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  }
+}
+
+async function applyErebor(filename) {
+  const res = await fetch('/api/apply-template', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({filename, template: 'adventures-in-middleearth'})
+  });
+  if (res.ok) {
+    await fetchCatalog();
+  }
+}
+
+async function startConversion(jobType = 'conversion') {
+  const pdf = document.getElementById('pdfSelect').value;
+  const sPage = parseInt(document.getElementById('startPage').value, 10) || 1;
+  const ePage = parseInt(document.getElementById('endPage').value, 10) || sPage;
+  const payload = {
+    pdf,
+    pages: `${sPage}-${Math.max(sPage, ePage)}`,
+    mode: document.getElementById('modeSelect').value,
+    target_lang: document.getElementById('targetLang').value,
+    template: document.getElementById('templateSelect').value,
+    model: document.getElementById('modelSelect').value,
+    batch_size: parseInt(document.getElementById('batchSize').value, 10) || 3,
+    cache_mode: document.getElementById('cacheMode').value,
+    dpi: parseInt(document.getElementById('dpiInput').value, 10) || 140,
+    extract_images: document.getElementById('extractImages').checked,
+    use_softmask: document.getElementById('useSoftmask').checked,
+    job_type: jobType,
+  };
+  const res = await fetch('/api/start', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    alert(data.error || 'Could not start conversion.');
+  }
+  pollStatus();
+}
+
+async function pauseConversion() {
+  await fetch('/api/cancel', {method: 'POST'});
+}
+
+let lastRunning = false;
+async function pollStatus() {
+  try {
+    const res = await fetch('/api/status');
+    const st = await res.json();
+    document.getElementById('startBtn').disabled = st.running;
+    document.getElementById('extractArtworkBtn').disabled = st.running;
+    document.getElementById('pauseBtn').disabled = !st.running;
+
+    const badge = document.getElementById('statusBadge');
+    badge.textContent = (st.status || 'idle').replace(/_/g, ' ').toUpperCase();
+    badge.className = 'status-badge ' + (
+      st.running ? 'running' : (st.status === 'completed' ? 'completed' : (st.status.includes('pause') ? 'paused' : ''))
+    );
+
+    if (st.pdf_name) {
+      document.getElementById('jobTitle').textContent = `${st.pdf_name} (${st.job_type === 'artwork' ? 'Artwork' : st.model})`;
+    }
+    const pct = st.percent || 0;
+    document.getElementById('progressBar').style.width = `${pct}%`;
+    document.getElementById('progressLabel').textContent = `${pct}% (${st.completed_batches} / ${st.total_batches} ${st.job_type === 'artwork' ? 'pages' : 'batches'})`;
+    document.getElementById('metricPages').textContent = st.current_pages || '—';
+    document.getElementById('metricBatches').textContent = `${st.completed_batches} / ${st.total_batches}`;
+    document.getElementById('metricTokens').textContent = (st.total_tokens || 0).toLocaleString();
+
+    if (st.edit_url) {
+      document.getElementById('metricLink').innerHTML = `<a href="${st.edit_url}" target="_blank" rel="noopener" style="color:#A51E22;">Open Live Brew &rarr;</a>`;
+    } else document.getElementById('metricLink').textContent = '—';
+    document.getElementById('artworkResult').textContent = st.asset_directory ? `${st.artwork_count || 0} artwork files · ${st.asset_directory}` : '';
+
+    if (st.logs && st.logs.length) {
+      const logEl = document.getElementById('logConsole');
+      const atBottom = logEl.scrollHeight - logEl.clientHeight <= logEl.scrollTop + 40;
+      logEl.textContent = st.logs.join('\n');
+      if (atBottom) {
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+    }
+
+    if (lastRunning && !st.running) {
+      fetchCatalog();
+    }
+    lastRunning = st.running;
+  } catch (e) {
+    // ignore transient poll errors
+  }
+}
+
+fetchCatalog();
+setInterval(pollStatus, 1000);
+</script>
+</body>
+</html>
+"""
+
+
+class ConverterUIHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, html: str) -> None:
+        body = html.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path in {"/", "/index.html"}:
+            self._send_html(DASHBOARD_HTML.replace("http://localhost:8000", homebrewery_url()))
+            return
+        if parsed.path == "/api/catalog":
+            load_dotenv(ROOT / ".env")
+            saved_list = []
+            for _, state in _find_saved_states():
+                src_path = Path(state.get("source", ""))
+                saved_list.append(
+                    {
+                        "pdf_name": src_path.name,
+                        "mode": state.get("mode", "translate"),
+                        "model": state.get("model", DEFAULT_MODEL),
+                        "selected_pages": state.get("selected_pages", ""),
+                        "completed_batches": state.get("completed_batches", 0),
+                        "total_batches": state.get("total_batches", 0),
+                        "next_page": state.get("next_page"),
+                        "status": state.get("status", ""),
+                        "extract_images": state.get("extract_images", True),
+                        "use_softmask": state.get("use_softmask", True),
+                        "batch_size": state.get("batch_size", 3),
+                        "render_dpi": state.get("render_dpi", 140),
+                    }
+                )
+            self._send_json(
+                {
+                    "default_model": os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
+                    "models": [{"id": model, "name": name} for model, name in MODEL_OPTIONS],
+                    "pdfs": list_pdf_catalog(),
+                    "templates": [
+                        {"id": k, "name": v["name"], "description": v["description"]}
+                        for k, v in list_templates().items()
+                    ],
+                    "saved_states": saved_list,
+                    "outputs": list_markdown_outputs(),
+                }
+            )
+            return
+        if parsed.path == "/api/status":
+            self._send_json(JOB_MANAGER.get_snapshot())
+            return
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+        try:
+            payload = json.loads(raw_body) if raw_body else {}
+        except json.JSONDecodeError:
+            self._send_json({"error": "Invalid JSON body."}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/start":
+            ok, msg = JOB_MANAGER.start_job(payload)
+            status = HTTPStatus.OK if ok else HTTPStatus.CONFLICT
+            self._send_json({"ok": ok, "message": msg, "error": None if ok else msg}, status=status)
+            return
+
+        if parsed.path == "/api/cancel":
+            ok = JOB_MANAGER.request_cancel()
+            self._send_json({"ok": ok})
+            return
+
+        if parsed.path == "/api/apply-template":
+            filename = str(payload.get("filename", "")).strip()
+            template_id = str(payload.get("template", "erebor") or "erebor").strip()
+            target_md = (MARKDOWN_DIR / filename).resolve()
+            try:
+                target_md.relative_to(MARKDOWN_DIR.resolve())
+            except ValueError:
+                self._send_json({"error": "Invalid file path."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if not target_md.is_file():
+                self._send_json({"error": "Markdown file not found."}, status=HTTPStatus.NOT_FOUND)
+                return
+            apply_template_to_markdown_file(target_md, template_id=template_id)
+            self._send_json({"ok": True, "filename": filename, "template": template_id})
+            return
+
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+
+def create_http_server(host: str = "127.0.0.1", port: int = 8050) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer((host, port), ConverterUIHandler)
+
+
+def run_web_ui(host: str = "127.0.0.1", port: int = 8050, open_browser: bool = True) -> None:
+    server = create_http_server(host=host, port=port)
+    url = f"http://{host}:{port}"
+    console_log(f"Erebor & D&D PDF Converter Studio running at {url}")
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        console_log("Shutting down web UI...")
+    finally:
+        server.server_close()
