@@ -123,7 +123,13 @@
   font-family: 'Alois Light', sans-serif;
   font-size: 10pt;
 }
-.page .note { font-size: 10pt; }
+.page .note {
+  font-size: 10pt;
+  background-image: url('/files/content/assets/note-paper-background.webp');
+  background-size: 100% 100%;
+  background-position: center;
+  background-repeat: no-repeat;
+}
 .page .note, .page .descriptive {
   background-color: #EAE1CD;
   border: 1.5px solid var(--Erebor_Gold_Border);
@@ -132,6 +138,13 @@
   padding: 0.24cm 0.3cm;
   margin-top: 0.3cm;
   margin-bottom: 0.35cm;
+}
+.page .note {
+  background-color: transparent;
+  border: none;
+  border-image: none;
+  border-radius: 0;
+  box-shadow: none;
 }
 .page .note h5, .page .descriptive h5 {
   color: var(--Erebor_Crimson);

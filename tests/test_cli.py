@@ -1,9 +1,12 @@
 import json
+import io
 import tempfile
 import unittest
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 import pymupdf
 
@@ -20,6 +23,80 @@ from homebrewery_converter.converter import TokenLimitReachedError
 
 
 class MarkdownOutputPathTests(unittest.TestCase):
+    def test_format_validation_preserves_metadata_and_reports_missing_assets(self):
+        from homebrewery_converter.webapp import validate_markdown_file
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "example.md"
+            metadata = "```metadata\nstyleTemplate: adventures-in-middleearth\n```\n"
+            path.write_text(metadata + "{{monster\n**Armor Class** 12\n}}\n![Art](missing.png)", encoding="utf-8")
+            result = validate_markdown_file(path)
+            self.assertFalse(result["ok"])
+            self.assertEqual(len(result["fixes"]), 1)
+            self.assertEqual(result["errors"], ["Missing local image asset: missing.png"])
+            self.assertTrue(path.read_text(encoding="utf-8").startswith(metadata))
+            self.assertEqual(validate_markdown_file(path)["fixes"], [])
+
+    def test_combined_restart_is_guarded_and_reports_homebrewery_failures(self):
+        from homebrewery_converter import webapp
+
+        for running, failure, expected in [(True, None, 409), (False, OSError("offline"), 502), (False, None, 200)]:
+            with self.subTest(running=running, failure=failure):
+                handler = webapp.ConverterUIHandler.__new__(webapp.ConverterUIHandler)
+                handler.path = "/api/restart"
+                handler.headers = {"Host": "127.0.0.1:8050"}
+                handler.rfile = io.BytesIO(b"{}")
+                handler.server = SimpleNamespace(restarting=False, shutdown=Mock())
+                handler._send_json = Mock()
+                with patch.dict(webapp.JOB_MANAGER._state, {"running": running}), patch.object(webapp, "restart_homebrewery", side_effect=failure) as restart, patch.object(webapp.threading, "Thread") as thread:
+                    handler.do_POST()
+                    call = handler._send_json.call_args
+                    self.assertEqual(call.args[1] if len(call.args) > 1 else 200, expected)
+                    self.assertEqual(restart.call_count, 0 if running else 1)
+                    self.assertEqual(thread.call_count, 1 if expected == 200 else 0)
+                    self.assertEqual(handler.server.restarting, expected == 200)
+
+    def test_start_endpoint_returns_json_and_honors_restart_guard(self):
+        from homebrewery_converter import webapp
+
+        payload = {"pdf": "example.pdf", "pages": "1-2"}
+        body = json.dumps(payload).encode("utf-8")
+        for restarting, accepted, expected in [(False, True, 200), (False, False, 409), (True, True, 409)]:
+            with self.subTest(restarting=restarting, accepted=accepted):
+                handler = webapp.ConverterUIHandler.__new__(webapp.ConverterUIHandler)
+                handler.path = "/api/start"
+                handler.headers = {"Content-Length": str(len(body))}
+                handler.rfile = io.BytesIO(body)
+                handler.server = SimpleNamespace(restarting=restarting)
+                handler._send_json = Mock()
+                handler.send_error = Mock()
+                with patch.object(webapp.JOB_MANAGER, "start_job", return_value=(accepted, "Test message")) as start:
+                    handler.do_POST()
+                    handler.send_error.assert_not_called()
+                    call = handler._send_json.call_args
+                    status = call.kwargs.get("status", call.args[1] if len(call.args) > 1 else 200)
+                    self.assertEqual(status, expected)
+                    if restarting:
+                        start.assert_not_called()
+                        self.assertEqual(call.args[0]["error"], "The services are restarting.")
+                    else:
+                        start.assert_called_once_with(payload)
+                        self.assertEqual(call.args[0]["ok"], accepted)
+                        self.assertEqual(call.args[0]["error"], None if accepted else "Test message")
+
+    def test_combined_restart_refuses_external_origins(self):
+        from homebrewery_converter import webapp
+
+        handler = webapp.ConverterUIHandler.__new__(webapp.ConverterUIHandler)
+        handler.path = "/api/restart"
+        handler.headers = {"Host": "127.0.0.1:8050", "Origin": "https://example.com"}
+        handler.rfile = io.BytesIO(b"{}")
+        handler._send_json = Mock()
+        with patch.object(webapp, "restart_homebrewery") as restart:
+            handler.do_POST()
+            self.assertEqual(handler._send_json.call_args.args[1], 403)
+            restart.assert_not_called()
+
     def test_manual_token_budget_is_not_bypassed_by_fallbacks(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -218,6 +295,42 @@ class InteractiveWizardAndTokenLimitTests(unittest.TestCase):
 
 
 class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
+    def test_dashboard_force_and_start_stop_controls(self):
+        from homebrewery_converter.webapp import DASHBOARD_HTML
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node.js is required to exercise dashboard JavaScript")
+        script = Path(__file__).with_name("dashboard_controls.js")
+        result = subprocess.run([node, str(script)], input=DASHBOARD_HTML, text=True, encoding="utf-8", capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_billing_guidance_does_not_block_other_models_or_overwrite_overload(self):
+        from homebrewery_converter.converter import ModelRetryPolicy, translate_batch
+        from homebrewery_converter.extractor import PageContent
+
+        class ProviderError(Exception):
+            def __init__(self, code, message):
+                super().__init__(message)
+                self.code = code
+
+        calls = []
+        policy = ModelRetryPolicy(cooldown_seconds=0)
+
+        def generate_content(*, model, **kwargs):
+            calls.append(model)
+            if model == "busy":
+                raise ProviderError(503, "High demand")
+            if model == "exhausted":
+                raise ProviderError(429, "Check your plan and billing details. Quota exceeded: GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+            return SimpleNamespace(text=json.dumps({"markdown": "# Result", "glossary_terms": []}), usage_metadata=None)
+
+        client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+        translate_batch(client, "busy", [PageContent(1, "Text", b"png", ())], {}, "", fallback_models=["exhausted", "available"], retry_policy=policy)
+        self.assertEqual(calls, ["busy", "exhausted", "available"])
+        self.assertEqual(policy.blocked, {"exhausted": "quota"})
+        self.assertEqual(policy.last_failures, {"busy": "overload", "exhausted": "quota"})
+
     def test_daily_quota_falls_back_mid_session_and_skips_exhausted_model(self):
         from homebrewery_converter.converter import ModelRetryPolicy, translate_batch
         from homebrewery_converter.extractor import PageContent
@@ -321,12 +434,14 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
         def generate_content(**kwargs):
             calls.append(True)
             if len(calls) == 1:
-                raise RateError("Requests per minute exceeded")
+                raise RateError("Requests per minute exceeded. Check your plan and billing details.")
             return SimpleNamespace(text=json.dumps({"markdown": "# Result", "glossary_terms": []}), usage_metadata=None)
 
         client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
-        translate_batch(client, "primary", [PageContent(1, "Text", b"png", ())], {}, "", fallback_models=[], retry_policy=ModelRetryPolicy(clock_fn=lambda: 0, cooldown_seconds=0), sleep_fn=waits.append)
+        policy = ModelRetryPolicy(clock_fn=lambda: 0, cooldown_seconds=0)
+        translate_batch(client, "primary", [PageContent(1, "Text", b"png", ())], {}, "", fallback_models=[], retry_policy=policy, sleep_fn=waits.append)
         self.assertEqual(waits, [120])
+        self.assertEqual(policy.blocked, {})
 
     def test_authentication_failure_does_not_cycle_models(self):
         from homebrewery_converter.converter import translate_batch
@@ -395,6 +510,31 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
                 self.assertEqual(manager.get_snapshot()["status"], "completed")
                 self.assertFalse(extract.call_args.args[1].use_softmask)
                 client.assert_not_called()
+
+    def test_model_receives_exact_asset_preview_and_layout_context(self):
+        from types import SimpleNamespace
+        from homebrewery_converter.converter import translate_batch
+        from homebrewery_converter.extractor import extract_page
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            with pymupdf.open() as document:
+                page = document.new_page(width=400, height=400)
+                image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 100), False)
+                image.clear_with(120)
+                page.insert_image(pymupdf.Rect(40, 80, 140, 180), stream=image.tobytes("png"))
+                content = extract_page(document, 0, root / "assets" / "sample", root / "snapshots",
+                                       "sample", 72, {}, render_snapshot=False)
+            client = Mock()
+            client.models.generate_content.return_value = SimpleNamespace(
+                text=json.dumps({"markdown": "# Test", "glossary_terms": []}), usage_metadata=None)
+            translate_batch(client, "test-model", [content], {}, "", fallback_models=[])
+            contents = client.models.generate_content.call_args.kwargs["contents"]
+            self.assertIn("bbox (40.0, 80.0, 140.0, 180.0)", contents[0])
+            self.assertIn("not a verified caption", contents[0])
+            self.assertIn(content.assets[0].path, contents[1])
+            self.assertEqual(contents[2].inline_data.mime_type, "image/png")
+            self.assertTrue(contents[2].inline_data.data.startswith(b"\x89PNG"))
 
     def test_503_overload_falls_back_to_secondary_model_and_succeeds(self):
         from homebrewery_converter.converter import translate_batch

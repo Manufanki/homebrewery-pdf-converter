@@ -4,10 +4,137 @@ from pathlib import Path
 
 import pymupdf
 
-from homebrewery_converter.extractor import extract_page
+from homebrewery_converter.extractor import extract_page, _render_image_placement, _extract_image_bytes_with_transparency
 
 
 class ExtractorTests(unittest.TestCase):
+    def test_excludes_page_background_beneath_prose_and_portraits(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            with pymupdf.open() as document:
+                background = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 400, 400), False)
+                background.clear_with(240)
+                portrait = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 100, 150), False)
+                portrait.clear_with(80)
+                for page_index in range(2):
+                    page = document.new_page(width=400, height=400)
+                    page.insert_image(page.rect, stream=background.tobytes("png"))
+                    for left in (20, 220):
+                        remaining = page.insert_textbox(pymupdf.Rect(left, 30, left + 160, 220), "Kelda and the travellers. " * 16, fontsize=10)
+                        self.assertGreaterEqual(remaining, 0)
+                    page.insert_image(pymupdf.Rect(40, 240, 140, 390), stream=portrait.tobytes("png"))
+                content = extract_page(document, 0, root / "assets" / "sample", root / "snapshots",
+                                       "sample", 72, {}, render_snapshot=False)
+            self.assertEqual(len(content.assets), 1)
+            self.assertEqual(content.assets[0].bbox, (40.0, 240.0, 140.0, 390.0))
+
+    def test_converts_single_channel_spot_color_artwork_to_browser_png(self) -> None:
+        with pymupdf.open() as document:
+            page = document.new_page(width=400, height=400)
+            image = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 100, 100), False)
+            image.clear_with(120)
+            xref = page.insert_image(pymupdf.Rect(40, 80, 140, 180), stream=image.tobytes("png"))
+            document.xref_set_key(xref, "ColorSpace", "[/DeviceN [/Black] /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 0 1] /N 1 >>]")
+            self.assertIn("DeviceN", str(pymupdf.Pixmap(document, xref).colorspace))
+            processed = _extract_image_bytes_with_transparency(
+                document, xref, 0, {"image": b"embedded-jpx", "ext": "jpx", "width": 100, "height": 100})
+            self.assertIsNotNone(processed)
+            image_data, extension, has_alpha, width, height = processed
+            self.assertEqual((extension, has_alpha, width, height), ("png", False, 100, 100))
+            self.assertTrue(image_data.startswith(b"\x89PNG"))
+            self.assertEqual(pymupdf.Pixmap(image_data).colorspace.n, 3)
+
+    def test_tiny_transform_values_are_valid_pdf_numbers(self) -> None:
+        image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 100), False)
+        image.clear_with(120)
+        rendered = _render_image_placement(image.tobytes("png"),
+                                           pymupdf.Matrix(100, 5.96e-8, -1.14e-5, 100, 0, 0),
+                                           pymupdf.Rect(0, 0, 100, 100), 72, False)
+        self.assertEqual(rendered.pixel(50, 50), (120, 120, 120))
+
+    def test_preserves_high_resolution_artwork_and_each_visible_placement(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            with pymupdf.open() as document:
+                page = document.new_page(width=400, height=400)
+                image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 1000, 1000), False)
+                image.clear_with(120)
+                xref = page.insert_image(pymupdf.Rect(240, 240, 340, 340), stream=image.tobytes("png"))
+                page.insert_image(pymupdf.Rect(40, 80, 140, 180), xref=xref)
+                page.insert_text((40, 195), "Figure 1: The northern gate")
+                content = extract_page(document, 0, root / "assets" / "sample", root / "snapshots",
+                                       "sample", 72, {}, render_snapshot=False)
+
+            self.assertEqual(len(content.asset_links), 1)
+            self.assertEqual(len(content.assets), 2)
+            self.assertEqual(content.assets[0].bbox, (40.0, 80.0, 140.0, 180.0))
+            self.assertEqual(content.assets[1].bbox, (240.0, 240.0, 340.0, 340.0))
+            self.assertIn("The northern gate", content.assets[0].nearby_text)
+            self.assertIn("bbox", content.assets[0].format_for_prompt())
+            self.assertTrue(content.assets[0].preview.startswith(b"\x89PNG"))
+
+    def test_preserves_full_page_illustrations_and_small_content_images(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            with pymupdf.open() as document:
+                page = document.new_page(width=400, height=400)
+                image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 100), False)
+                image.clear_with(120)
+                xref = page.insert_image(page.rect, stream=image.tobytes("png"))
+                page.insert_image(pymupdf.Rect(20, 20, 60, 60), xref=xref)
+                content = extract_page(document, 0, root / "assets" / "sample", root / "snapshots",
+                                       "sample", 72, {}, render_snapshot=False)
+            self.assertEqual(len(content.assets), 2)
+
+    def test_rotated_asset_does_not_capture_surrounding_page_content(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            with pymupdf.open() as document:
+                page = document.new_page(width=400, height=400)
+                image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 200), False)
+                image.clear_with(120)
+                page.insert_image(pymupdf.Rect(40, 80, 240, 180), stream=image.tobytes("png"), rotate=90)
+                page.draw_rect(pymupdf.Rect(40, 80, 100, 140), color=(1, 0, 0), fill=(1, 0, 0))
+                content = extract_page(document, 0, root / "assets" / "sample", root / "snapshots",
+                                       "sample", 72, {}, render_snapshot=False)
+            self.assertEqual(len(content.assets), 1)
+            extracted = pymupdf.Pixmap(str(root / content.asset_links[0]))
+            self.assertEqual((extracted.width, extracted.height), (200, 100))
+            self.assertEqual(extracted.pixel(10, 10), (120, 120, 120))
+            self.assertEqual(extracted.pixel(190, 90), (120, 120, 120))
+
+    def test_adjacent_image_tiles_form_one_complete_illustration(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            with pymupdf.open() as document:
+                page = document.new_page(width=400, height=400)
+                image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 100), False)
+                image.clear_with(80)
+                page.insert_image(pymupdf.Rect(40, 80, 140, 180), stream=image.tobytes("png"))
+                image.clear_with(180)
+                page.insert_image(pymupdf.Rect(140, 80, 240, 180), stream=image.tobytes("png"))
+                content = extract_page(document, 0, root / "assets" / "sample", root / "snapshots",
+                                       "sample", 72, {}, render_snapshot=False)
+            self.assertEqual(len(content.assets), 1)
+            self.assertEqual(content.assets[0].source_kind, "composite artwork crop")
+            self.assertEqual(content.assets[0].bbox, (40.0, 80.0, 240.0, 180.0))
+            extracted = pymupdf.Pixmap(str(root / content.asset_links[0]))
+            self.assertEqual(extracted.pixel(10, 10), (80, 80, 80))
+            self.assertEqual(extracted.pixel(190, 10), (180, 180, 180))
+
+    def test_extracts_vector_illustration_without_embedded_images(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            with pymupdf.open() as document:
+                page = document.new_page(width=400, height=400)
+                for offset in range(4):
+                    page.draw_circle((120 + offset * 10, 140), 50, color=(0, 0, 0))
+                content = extract_page(document, 0, root / "assets" / "sample", root / "snapshots",
+                                       "sample", 72, {}, render_snapshot=False)
+            self.assertEqual(len(content.assets), 1)
+            self.assertEqual(content.assets[0].source_kind, "vector artwork crop")
+            self.assertTrue((root / content.asset_links[0]).is_file())
+
     def test_extracts_text_and_renders_page_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)

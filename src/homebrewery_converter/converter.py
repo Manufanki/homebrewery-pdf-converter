@@ -242,12 +242,23 @@ def translate_batch(
     )
     contents: list[Any] = [prompt]
     for page in pages:
-        contents.extend(
-            [
+        if page.snapshot:
+            contents.extend([
                 f"Visual snapshot for PDF page {page.page_number}:",
                 types.Part.from_bytes(data=page.snapshot, mime_type="image/png"),
-            ]
-        )
+            ])
+        previewed_paths: set[str] = set()
+        for asset in page.assets:
+            if asset.path in previewed_paths:
+                continue
+            preview = asset.preview
+            if preview:
+                contents.extend([
+                    f"Exact extracted asset preview for {asset.path} on PDF page {page.page_number}. "
+                    "Match this picture to the page snapshot before choosing its placement or caption.",
+                    types.Part.from_bytes(data=preview, mime_type="image/png"),
+                ])
+                previewed_paths.add(asset.path)
 
     policy = retry_policy or ModelRetryPolicy()
     candidate_models = build_model_candidate_chain(model, fallback_models=fallback_models)
@@ -331,7 +342,7 @@ def translate_batch(
             is_timeout = isinstance(error, (TimeoutError, httpx.TimeoutException)) or code == 504
             is_overload = is_overload_or_unavailable_error(error) or isinstance(error, httpx.TransportError)
             lowered = error_text.lower()
-            hard_quota = is_quota and any(marker in lowered for marker in ("per day", "per_day", "daily", "rpd", "tpd", "billing"))
+            hard_quota = is_quota and any(marker in lowered for marker in ("per day", "per_day", "perday", "daily", "rpd", "tpd"))
             if not (is_quota or is_not_found or is_timeout or is_overload):
                 raise
             reason = "quota" if is_quota else "unavailable" if is_not_found else "timeout" if is_timeout else "overload"
@@ -344,9 +355,6 @@ def translate_batch(
             policy.fail(active_model, reason, permanent=hard_quota or is_not_found, retry_after=retry_after)
             candidate_models.remove(active_model)
             candidate_models.append(active_model)
-            if "billing" in lowered and is_quota:
-                for candidate in candidate_models:
-                    policy.fail(candidate, "quota", permanent=True)
             if log_callback:
                 log_callback(
                     f"  [!] {active_model}: {reason} ({code or type(error).__name__}); "

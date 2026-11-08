@@ -44,15 +44,24 @@ The source page snapshots are authoritative for layout and visual structure; ext
 
 SYSTEM_PROMPT = TRANSLATE_SYSTEM_PROMPT
 
+IMAGE_FIDELITY_PROMPT = r"""
+Image identity and placement:
+- Every asset preview is labelled with its exact local path. Match the preview itself to the page snapshot; never assign a filename by list order or guess its subject from adjacent prose.
+- Image metadata describes each visible occurrence: PDF page, bbox in points measured from the top-left, and nearby source text. Reused files may have several occurrences. Keep meaningful occurrences at their respective positions in the reading order, next to the matching paragraph, heading, map key, or actual caption, not collected at the end of the batch or moved to another source page.
+- Nearby text is context, not a verified caption. Use an image title or caption only if its association is visually clear in the source snapshot and agrees with the asset preview. Never borrow an unrelated heading, NPC name, or previous-page caption. If uncertain, use a short neutral alt text describing only what is visibly present; do not invent a title or caption.
+- Include meaningful small illustrations, portraits, maps, diagrams, and full-page illustrations. Large dimensions alone do not make an image a background. Omit parchment, borders, watermarks, and purely decorative layers only when the preview and snapshot show that role.
+- Use the suggested dimensions for the matching occurrence. Place artwork wider than a text column in a {{wide ...}} block so it does not overlap the other column. Preserve semantic reading-order placement without absolute positioning or explicit page/column breaks.
+"""
+
 
 def get_system_prompt(mode: str = "translate", target_language: str = "German") -> str:
     if mode == "convert":
-        return CONVERT_ONLY_SYSTEM_PROMPT
+        return CONVERT_ONLY_SYSTEM_PROMPT + IMAGE_FIDELITY_PROMPT
     if target_language.strip().lower() not in {"german", "de", "deutsch"}:
         return TRANSLATE_SYSTEM_PROMPT.replace("German", target_language.strip()).replace(
             "### Aktionen", f"### Actions (translated to {target_language.strip()})"
-        )
-    return TRANSLATE_SYSTEM_PROMPT
+        ) + IMAGE_FIDELITY_PROMPT
+    return TRANSLATE_SYSTEM_PROMPT + IMAGE_FIDELITY_PROMPT
 
 
 OUTPUT_SCHEMA = {

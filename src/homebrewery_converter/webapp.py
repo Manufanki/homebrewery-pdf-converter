@@ -4,6 +4,8 @@ import argparse
 import base64
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -12,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 import pymupdf as fitz
 from dotenv import load_dotenv
@@ -30,6 +33,7 @@ from .cli import (
 )
 from .converter import normalize_model_name, MODEL_OPTIONS, DEFAULT_MODEL
 from .templates import build_frontmatter, list_templates, template_id as resolve_template_id
+from .postprocess import validate_homebrewery_format
 
 
 def _encode_homebrewery_id(filename: str) -> str:
@@ -39,6 +43,25 @@ def _encode_homebrewery_id(filename: str) -> str:
 
 def homebrewery_url() -> str:
     return os.getenv("HOMEBREWERY_URL", "http://localhost:8000").rstrip("/")
+
+
+def restart_homebrewery() -> None:
+  url = homebrewery_url()
+  parsed = urlparse(url)
+  if parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+    raise ValueError("Only a local Homebrewery server can be restarted.")
+  request = Request(f"{url}/api/restart", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+  with urlopen(request, timeout=10) as response:
+    if not json.load(response).get("ok"):
+      raise ValueError("Homebrewery did not accept the restart.")
+
+
+def validate_markdown_file(path: Path) -> dict[str, Any]:
+  original = path.read_text(encoding="utf-8")
+  result = validate_homebrewery_format(original, path.parent, repair=True)
+  if result.text != original:
+    atomic_write(path, result.text)
+  return {"ok": not result.errors, "fixes": result.fixes, "errors": result.errors}
 
 
 def list_pdf_catalog(pdf_dir: Path | None = None) -> list[dict[str, Any]]:
@@ -654,6 +677,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   </div>
   <div class="header-links">
     <a href="http://localhost:8000/files" target="_blank" rel="noopener">Open Local Homebrewery Server (:8000)</a>
+    <button type="button" id="restartButton" onclick="restartStudio()">Restart Studio &amp; Homebrewery</button>
   </div>
 </header>
 
@@ -724,13 +748,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <div class="form-row">
       <div class="form-group">
-        <label for="cacheMode">Checkpoint Cache</label>
-        <select id="cacheMode">
-          <option value="resume">Resume / Reuse Cached Batches</option>
-          <option value="force">Force Re-translate Selected Pages</option>
-        </select>
-      </div>
-      <div class="form-group">
         <label for="dpiInput">Snapshot DPI</label>
         <input type="number" id="dpiInput" min="72" max="300" value="140" />
       </div>
@@ -750,8 +767,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="btn-row">
-      <button class="btn-primary" id="startBtn" onclick="startConversion()">Start Conversion</button>
-      <button class="btn-secondary" id="pauseBtn" onclick="pauseConversion()" disabled>Pause</button>
+      <button class="btn-primary" id="startBtn" onclick="toggleConversion()">Start Conversion</button>
+      <div class="checkbox-row" style="margin:0;">
+        <input type="checkbox" id="forceConversion" />
+        <label for="forceConversion" style="margin:0;text-transform:none;" title="Ignore cached batches and regenerate selected pages; additional API usage may apply.">Force</label>
+      </div>
     </div>
   </div>
 
@@ -795,7 +815,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <div class="card">
       <h2>Generated Homebrewery Markdown Files</h2>
-      <div class="hint">Click <strong>Open in Homebrewery</strong> to view or print your translated book, or <strong>Apply Adventures in Middleearth Theme</strong> to upgrade any existing Markdown file with the Adventures in Middleearth CSS template.</div>
       <table class="files-table">
         <thead>
           <tr>
@@ -925,7 +944,7 @@ function resumeSaved(s) {
   document.getElementById('useSoftmask').checked = s.use_softmask !== false;
   if (s.batch_size) document.getElementById('batchSize').value = s.batch_size;
   if (s.render_dpi) document.getElementById('dpiInput').value = s.render_dpi;
-  document.getElementById('cacheMode').value = 'resume';
+  document.getElementById('forceConversion').checked = false;
   startConversion();
 }
 
@@ -944,25 +963,49 @@ function renderOutputs(outputs) {
       <td>${out.updated_at}</td>
       <td>
         <a class="action-link" href="${out.edit_url}" target="_blank" rel="noopener">Open in Homebrewery</a>
-        <button class="action-btn" onclick="applyErebor('${out.name}')">Apply Adventures in Middleearth</button>
+        <button class="action-btn" type="button">Validate &amp; Fix Format</button>
       </td>
     `;
+    const button = tr.querySelector('button');
+    button.addEventListener('click', () => validateFormat(out.name, button));
     tbody.appendChild(tr);
   }
 }
 
-async function applyErebor(filename) {
-  const res = await fetch('/api/apply-template', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({filename, template: 'adventures-in-middleearth'})
-  });
-  if (res.ok) {
+async function validateFormat(filename, button) {
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/validate-format', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({filename})
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Validation failed.');
+    alert(`${result.ok ? 'Format checks passed.' : 'Formatting problems remain.'} ${result.fixes.length} fix(es).` + (result.errors.length ? '\n' + result.errors.join('\n') : ''));
     await fetchCatalog();
-  }
+  } catch (error) { alert(error.message); }
+  finally { button.disabled = false; }
+}
+
+let lastRunning = false;
+let lastStatus = 'idle';
+let conversionRequestPending = false;
+
+function updateConversionControls() {
+  const stopping = lastRunning && lastStatus === 'pausing';
+  const button = document.getElementById('startBtn');
+  button.textContent = stopping ? 'Stopping...' : (lastRunning ? 'Stop Conversion' : 'Start Conversion');
+  button.disabled = conversionRequestPending || stopping;
+  document.getElementById('extractArtworkBtn').disabled = lastRunning || conversionRequestPending;
+  document.getElementById('forceConversion').disabled = lastRunning || conversionRequestPending;
+}
+
+async function toggleConversion() {
+  if (lastRunning) await pauseConversion();
+  else await startConversion();
 }
 
 async function startConversion(jobType = 'conversion') {
+  if (lastRunning || conversionRequestPending) return;
   const pdf = document.getElementById('pdfSelect').value;
   const sPage = parseInt(document.getElementById('startPage').value, 10) || 1;
   const ePage = parseInt(document.getElementById('endPage').value, 10) || sPage;
@@ -974,36 +1017,59 @@ async function startConversion(jobType = 'conversion') {
     template: document.getElementById('templateSelect').value,
     model: document.getElementById('modelSelect').value,
     batch_size: parseInt(document.getElementById('batchSize').value, 10) || 3,
-    cache_mode: document.getElementById('cacheMode').value,
+    cache_mode: document.getElementById('forceConversion').checked ? 'force' : 'resume',
     dpi: parseInt(document.getElementById('dpiInput').value, 10) || 140,
     extract_images: document.getElementById('extractImages').checked,
     use_softmask: document.getElementById('useSoftmask').checked,
     job_type: jobType,
   };
-  const res = await fetch('/api/start', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(payload)
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    alert(data.error || 'Could not start conversion.');
+  conversionRequestPending = true;
+  updateConversionControls();
+  try {
+    const res = await fetch('/api/start', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not start conversion.');
+    lastRunning = true;
+    lastStatus = 'starting';
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    conversionRequestPending = false;
+    updateConversionControls();
+    await pollStatus();
   }
-  pollStatus();
 }
 
 async function pauseConversion() {
-  await fetch('/api/cancel', {method: 'POST'});
+  if (!lastRunning || conversionRequestPending || lastStatus === 'pausing') return;
+  conversionRequestPending = true;
+  updateConversionControls();
+  try {
+    const res = await fetch('/api/cancel', {method: 'POST'});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Could not stop conversion.');
+    lastStatus = 'pausing';
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    conversionRequestPending = false;
+    updateConversionControls();
+    await pollStatus();
+  }
 }
 
-let lastRunning = false;
 async function pollStatus() {
   try {
     const res = await fetch('/api/status');
     const st = await res.json();
-    document.getElementById('startBtn').disabled = st.running;
-    document.getElementById('extractArtworkBtn').disabled = st.running;
-    document.getElementById('pauseBtn').disabled = !st.running;
+    const wasRunning = lastRunning;
+    lastRunning = st.running;
+    lastStatus = st.status || 'idle';
+    updateConversionControls();
 
     const badge = document.getElementById('statusBadge');
     badge.textContent = (st.status || 'idle').replace(/_/g, ' ').toUpperCase();
@@ -1035,16 +1101,37 @@ async function pollStatus() {
       }
     }
 
-    if (lastRunning && !st.running) {
+    if (wasRunning && !st.running) {
       fetchCatalog();
     }
-    lastRunning = st.running;
   } catch (e) {
     // ignore transient poll errors
   }
 }
 
+async function restartStudio() {
+  if (!confirm('Restart Studio and Homebrewery? Save any unsaved Homebrewery changes first.')) return;
+  const button = document.getElementById('restartButton');
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/restart', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Restart failed.');
+    const deadline = Date.now() + 60000;
+    const check = async () => {
+      try {
+        const status = await fetch('/api/status', {cache: 'no-store'});
+        if (status.ok && !(await status.json()).restarting) { location.reload(); return; }
+      } catch (error) {}
+      if (Date.now() < deadline) setTimeout(check, 1000);
+      else { button.disabled = false; alert('Restart timed out. Start the services manually.'); }
+    };
+    setTimeout(check, 1000);
+  } catch (error) { button.disabled = false; alert(error.message); }
+}
+
 fetchCatalog();
+pollStatus();
 setInterval(pollStatus, 1000);
 </script>
 </body>
@@ -1115,7 +1202,7 @@ class ConverterUIHandler(BaseHTTPRequestHandler):
             )
             return
         if parsed.path == "/api/status":
-            self._send_json(JOB_MANAGER.get_snapshot())
+            self._send_json({**JOB_MANAGER.get_snapshot(), "restarting": getattr(self.server, "restarting", False)})
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -1129,7 +1216,30 @@ class ConverterUIHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Invalid JSON body."}, status=HTTPStatus.BAD_REQUEST)
             return
 
+        if parsed.path == "/api/restart":
+          origin = self.headers.get("Origin")
+          if (origin and origin != f"http://{self.headers.get('Host')}") or self.headers.get("Sec-Fetch-Site") == "cross-site":
+            self._send_json({"error": "Cross-origin restarts are not allowed."}, HTTPStatus.FORBIDDEN)
+            return
+          with JOB_MANAGER._lock:
+            if JOB_MANAGER._state["running"] or getattr(self.server, "restarting", False):
+              self._send_json({"error": "Finish or pause the conversion before restarting, or wait for the current restart."}, HTTPStatus.CONFLICT)
+              return
+            self.server.restarting = True
+          try:
+            restart_homebrewery()
+          except (OSError, ValueError) as error:
+            self.server.restarting = False
+            self._send_json({"error": f"Homebrewery restart failed: {error}. Restart Homebrewery manually once to load its restart endpoint."}, HTTPStatus.BAD_GATEWAY)
+            return
+          self._send_json({"ok": True})
+          threading.Thread(target=self.server.shutdown, daemon=True).start()
+          return
+
         if parsed.path == "/api/start":
+            if getattr(self.server, "restarting", False):
+                self._send_json({"error": "The services are restarting."}, HTTPStatus.CONFLICT)
+                return
             ok, msg = JOB_MANAGER.start_job(payload)
             status = HTTPStatus.OK if ok else HTTPStatus.CONFLICT
             self._send_json({"ok": ok, "message": msg, "error": None if ok else msg}, status=status)
@@ -1139,6 +1249,31 @@ class ConverterUIHandler(BaseHTTPRequestHandler):
             ok = JOB_MANAGER.request_cancel()
             self._send_json({"ok": ok})
             return
+
+        if parsed.path == "/api/validate-format":
+          origin = self.headers.get("Origin")
+          if (origin and origin != f"http://{self.headers.get('Host')}") or self.headers.get("Sec-Fetch-Site") == "cross-site":
+            self._send_json({"error": "Cross-origin writes are not allowed."}, HTTPStatus.FORBIDDEN)
+            return
+          if JOB_MANAGER.get_snapshot()["running"]:
+            self._send_json({"error": "Pause or finish the conversion before repairing output files."}, HTTPStatus.CONFLICT)
+            return
+          target = (MARKDOWN_DIR / str(payload.get("filename", ""))).resolve()
+          try:
+            target.relative_to(MARKDOWN_DIR.resolve())
+            if target.suffix.lower() != ".md":
+              raise ValueError("Only Markdown files can be validated.")
+          except ValueError:
+            self._send_json({"error": "Invalid Markdown file path."}, HTTPStatus.BAD_REQUEST)
+            return
+          if not target.is_file():
+            self._send_json({"error": "Markdown file not found."}, HTTPStatus.NOT_FOUND)
+            return
+          try:
+            self._send_json(validate_markdown_file(target))
+          except (OSError, UnicodeError) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+          return
 
         if parsed.path == "/api/apply-template":
             filename = str(payload.get("filename", "")).strip()
@@ -1160,7 +1295,12 @@ class ConverterUIHandler(BaseHTTPRequestHandler):
 
 
 def create_http_server(host: str = "127.0.0.1", port: int = 8050) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), ConverterUIHandler)
+  server = ThreadingHTTPServer((host, port), ConverterUIHandler, bind_and_activate=False)
+  server.allow_reuse_address = False
+  server.restarting = False
+  server.server_bind()
+  server.server_activate()
+  return server
 
 
 def run_web_ui(host: str = "127.0.0.1", port: int = 8050, open_browser: bool = True) -> None:
@@ -1175,3 +1315,8 @@ def run_web_ui(host: str = "127.0.0.1", port: int = 8050, open_browser: bool = T
         console_log("Shutting down web UI...")
     finally:
         server.server_close()
+    if server.restarting:
+      command = "from homebrewery_converter.webapp import run_web_ui; " + f"run_web_ui(host={host!r}, port={server.server_port}, open_browser=False)"
+      env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+      subprocess.Popen([sys.executable, "-B", "-c", command], cwd=ROOT, env=env,
+               creationflags=subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0)
