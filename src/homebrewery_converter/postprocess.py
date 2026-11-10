@@ -11,8 +11,242 @@ _IMAGE_LINK = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 _FENCE = re.compile(r"^\s*```", re.MULTILINE)
 _LAYOUT_BREAK = re.compile(r"^[ \t]*\\(?:column|page)[ \t]*(?:\r?\n|$)")
 _STRAY_STATBLOCK_LINE = re.compile(r"^[ \t]*monster,frame(?:,wide)?[ \t]*(?:\r?\n|$)")
+_ORPHANED_IMAGE_DIMENSIONS = re.compile(r";[ \t]*\{(?=[^{}\r\n]*(?:width|height)\s*:)[^{}\r\n]*\}\}(?=[ \t]*(?:\r?\n|$))", re.IGNORECASE)
+_MUSTACHE_DELIMITER = re.compile(r"(?<!\\)\{\{|(?<!\\)\}\}")
 _SIZED_IMAGE = re.compile(r"(?<!\\)(!\[[^\]]*\]\(([^)]+)\))(?:[ \t]*\{([^{}\n]*)\})?")
 _ATTRIBUTE_PART = re.compile(r'''(?:[^,'"]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')+''')
+_LONG_NOTE_WORD_LIMIT = 300
+_WIDE_STATBLOCK_WORD_LIMIT = 220
+
+_ENGLISH_FUNCTION_WORDS = {
+    "the", "and", "of", "to", "that", "for", "with", "from", "this",
+    "they", "their", "have", "has", "had", "would", "could", "should", "when",
+    "where", "which", "while", "there", "these", "those", "some", "into",
+    "upon", "along", "might", "must", "will", "were", "been", "being", "about",
+    "after", "before", "between", "through", "during", "without", "within",
+    "other", "another", "such", "more", "most", "many", "much", "very", "also",
+    "only", "just", "even", "still", "already", "always", "never", "often",
+    "sometimes", "however", "though", "although", "because", "unless", "until",
+}
+_GERMAN_FUNCTION_WORDS = {
+    "der", "die", "das", "und", "zu", "den", "von", "mit", "sich", "auf",
+    "für", "nicht", "ein", "eine", "dem", "als", "auch", "es", "an", "werden",
+    "aus", "er", "hat", "dass", "sie", "nach", "wird", "bei", "einer", "um",
+    "am", "sind", "noch", "wie", "einem", "über", "einen", "so", "zum", "war",
+    "haben", "nur", "oder", "aber", "vor", "zur", "bis", "mehr", "durch", "man",
+    "sein", "wurde", "sei", "kann", "gegen", "vom", "können", "schon", "wenn",
+    "immer", "seine", "ihre", "ihren", "ihrem", "eines", "unter", "anderen",
+}
+
+
+def find_untranslated_english_lines(text: str, *, ignore_ogl: bool = True) -> list[tuple[int, str]]:
+    untranslated: list[tuple[int, str]] = []
+    in_fence = False
+    in_ogl = False
+    for line_number, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if _FENCE.match(raw_line):
+            in_fence = not in_fence
+            continue
+        if in_fence or not line or line.startswith("!["):
+            continue
+        if ignore_ogl and re.search(
+            r"OPEN GAME LICENSE|Wizards of the Coast|Product Identity:\s*The following|Open Game Content:\s*The Open",
+            line,
+            re.IGNORECASE,
+        ):
+            in_ogl = True
+        if in_ogl:
+            continue
+        if line.startswith("{{") and len(line) < 28:
+            continue
+        words = [word.lower() for word in re.findall(r"[A-Za-zÄÖÜäöüß']+", line)]
+        if len(words) < 3:
+            continue
+        en_hits = sum(1 for word in words if word in _ENGLISH_FUNCTION_WORDS)
+        de_hits = sum(1 for word in words if word in _GERMAN_FUNCTION_WORDS)
+        has_umlaut = any(char in line for char in "äöüÄÖÜß")
+        if (en_hits >= 2 and de_hits == 0 and not has_umlaut) or (
+            len(words) >= 5 and en_hits / len(words) >= 0.35 and de_hits == 0
+        ):
+            untranslated.append((line_number, line))
+    return untranslated
+
+
+def verify_batch_translation_completeness(
+    source_pages_text: list[str],
+    markdown: str,
+    *,
+    mode: str = "translate",
+    target_language: str = "German",
+) -> list[str]:
+    issues: list[str] = []
+    source_combined = "\n\n".join(page_text.strip() for page_text in source_pages_text if page_text.strip())
+    if not source_combined:
+        return issues
+
+    source_dice = [die.lower().replace("w", "d") for die in re.findall(r"\b\d+[dw]\d+\b", source_combined, re.IGNORECASE)]
+    output_dice = [die.lower().replace("w", "d") for die in re.findall(r"\b\d+[dw]\d+\b", markdown, re.IGNORECASE)]
+    for die_type in sorted(set(source_dice)):
+        if output_dice.count(die_type) < source_dice.count(die_type):
+            issues.append(
+                f"Missing dice roll/table '{die_type}': source has {source_dice.count(die_type)}, "
+                f"output has {output_dice.count(die_type)}."
+            )
+
+    if mode == "translate" and target_language.strip().lower() in {"german", "de", "deutsch"}:
+        untranslated = find_untranslated_english_lines(markdown, ignore_ogl=True)
+        if untranslated:
+            examples = "; ".join(f"L{line_no}: {content[:70]}" for line_no, content in untranslated[:4])
+            issues.append(f"Untranslated English text remained in {len(untranslated)} line(s) ({examples}).")
+
+    markdown_without_images = re.sub(r"!\[[^\]]*\]\([^)]+\)\s*(?:\{[^}]*\})?", "", markdown)
+    source_words = len(re.findall(r"\b\w+\b", source_combined))
+    output_words = len(re.findall(r"\b\w+\b", markdown_without_images))
+    if source_words >= 120 and output_words < source_words * 0.72:
+        issues.append(
+            f"Output word count ({output_words}) is significantly shorter than source ({source_words}); "
+            "content was likely omitted."
+        )
+
+    return issues
+
+
+def _repair_long_notes(text: str) -> tuple[str, list[str]]:
+    lines = text.splitlines(keepends=True)
+    stack: list[tuple[bool, int, int, int]] = []
+    note_blocks: list[tuple[int, int, int]] = []
+    line_offset = 0
+    in_fence = False
+
+    for line in lines:
+        if _FENCE.match(line):
+            in_fence = not in_fence
+        elif not in_fence:
+            for delimiter in _MUSTACHE_DELIMITER.finditer(line):
+                if delimiter.group() == "{{":
+                    is_note = bool(re.match(r"\{\{note(?=[,\s}]|$)", line[delimiter.start():], re.IGNORECASE))
+                    stack.append((is_note, line_offset, line_offset + len(line), line_offset))
+                elif stack:
+                    is_note, start, body_start, _ = stack.pop()
+                    if is_note:
+                        note_blocks.append((start, body_start, line_offset))
+        line_offset += len(line)
+
+    insertions: list[tuple[int, str]] = []
+    fixes: list[str] = []
+    for start, body_start, end in note_blocks:
+        body = text[body_start:end]
+        note_attributes = text[start + len("{{note"):body_start].rstrip("\r\n")
+        has_wide = bool(re.search(r"(?:^|[, \t])wide(?:[, \t\r\n]|$)", note_attributes, re.IGNORECASE))
+        has_two_columns = bool(re.search(r"\{\{\s*column-count\s*:\s*2\b", body, re.IGNORECASE))
+        if has_two_columns:
+            if not has_wide:
+                insertions.append((start + len("{{note"), ",wide"))
+                line_number = text.count("\n", 0, start) + 1
+                fixes.append(f"Line {line_number}: added wide layout to two-column note.")
+            continue
+        if re.search(r"\{\{\s*column-count\s*:\s*\d+", body, re.IGNORECASE):
+            continue
+
+        in_note_fence = False
+        words = 0
+        for line in body.splitlines():
+            if _FENCE.match(line):
+                in_note_fence = not in_note_fence
+                continue
+            if in_note_fence or line.strip() == "}}" or line.lstrip().startswith("{{"):
+                continue
+            words += len(re.findall(r"\b[\w]+(?:[’'-][\w]+)*\b", line, re.UNICODE))
+
+        if words <= _LONG_NOTE_WORD_LIMIT:
+            continue
+
+        line_number = text.count("\n", 0, start) + 1
+        if not has_wide:
+            insertions.append((start + len("{{note"), ",wide"))
+        column_start = body_start
+        body_lines = text[body_start:end].splitlines(keepends=True)
+        body_offset = body_start
+        for line in body_lines:
+            if re.match(r"^\s{0,3}#{1,6}\s+", line):
+                column_start = body_offset + len(line)
+                break
+            body_offset += len(line)
+        insertions.append((column_start, "{{column-count:2\n"))
+        insertions.append((end, "}}\n"))
+        fixes.append(f"Line {line_number}: added wide two-column layout to long note ({words} words).")
+
+    for position, addition in sorted(insertions, reverse=True):
+        text = text[:position] + addition + text[position:]
+    return text, fixes
+
+
+def _repair_wide_statblocks(text: str) -> tuple[str, list[str]]:
+    stack: list[tuple[bool, int, int, int]] = []
+    statblocks: list[tuple[int, int, int, int]] = []
+    line_offset = 0
+    in_fence = False
+
+    for line in text.splitlines(keepends=True):
+        if _FENCE.match(line):
+            in_fence = not in_fence
+        elif not in_fence:
+            for delimiter in _MUSTACHE_DELIMITER.finditer(line):
+                if delimiter.group() == "{{":
+                    opener_end = line_offset + len(line.rstrip("\r\n"))
+                    opener = line[delimiter.start():].rstrip("\r\n")
+                    is_statblock = bool(re.match(r"\{\{monster(?:[,\s}]|$)", opener, re.IGNORECASE)
+                                               and re.search(r"(?:^|[, \t])frame(?:[, \t]|$)", opener, re.IGNORECASE))
+                    stack.append((is_statblock, line_offset + delimiter.start(), opener_end, line_offset + len(line)))
+                elif stack:
+                    is_statblock, start, opener_end, body_start = stack.pop()
+                    if is_statblock:
+                        statblocks.append((start, opener_end, body_start, line_offset))
+        line_offset += len(line)
+
+    insertions: list[tuple[int, str]] = []
+    fixes: list[str] = []
+    for start, opener_end, body_start, end in statblocks:
+        block = text[body_start:end]
+        if re.search(r"(?:^|[, \t])wide(?:[, \t]|$)", text[start:opener_end], re.IGNORECASE):
+            continue
+
+        in_block_fence = False
+        words = 0
+        for line in block.splitlines():
+            if _FENCE.match(line):
+                in_block_fence = not in_block_fence
+                continue
+            if not in_block_fence and line.strip() != "}}":
+                words += len(re.findall(r"\b[\w]+(?:[’'-][\w]+)*\b", line, re.UNICODE))
+
+        if words <= _WIDE_STATBLOCK_WORD_LIMIT:
+            continue
+
+        line_number = text.count("\n", 0, start) + 1
+        insertions.append((opener_end, ",wide"))
+        fixes.append(f"Line {line_number}: made large monster statblock wide ({words} words).")
+
+    for position, addition in sorted(insertions, reverse=True):
+        text = text[:position] + addition + text[position:]
+    return text, fixes
+
+
+def _repair_orphaned_image_dimensions(text: str) -> tuple[str, list[str]]:
+    fixed_lines: list[str] = []
+    fixes: list[str] = []
+    in_fence = False
+    for line_number, line in enumerate(text.splitlines(keepends=True), start=1):
+        if _FENCE.match(line):
+            in_fence = not in_fence
+        elif not in_fence and "![" not in line:
+            match = _ORPHANED_IMAGE_DIMENSIONS.search(line)
+            if match:
+                line = line[:match.start()] + line[match.end():]
+                fixes.append(f"Line {line_number}: removed orphaned image dimensions from text.")
+        fixed_lines.append(line)
+    return "".join(fixed_lines), fixes
 
 
 def apply_image_dimensions(text: str, assets: list[ExtractedAsset]) -> str:
@@ -98,6 +332,8 @@ def validate_markdown(text: str, asset_root: Path | None = None) -> list[str]:
             target = match.group(1).split(" ", maxsplit=1)[0]
             if "://" in target or target.startswith("data:") or target.startswith("#"):
                 continue
+            if target.startswith("/files/content/"):
+                target = target.removeprefix("/files/content/")
             asset_path = (asset_root / target).resolve()
             try:
                 asset_path.relative_to(asset_root.resolve())
@@ -120,6 +356,13 @@ class FormatValidationResult:
 def validate_homebrewery_format(text: str, asset_root: Path | None = None, *, repair: bool = False) -> FormatValidationResult:
     fixes: list[str] = []
     errors: list[str] = []
+    if repair:
+        text, dimension_fixes = _repair_orphaned_image_dimensions(text)
+        fixes.extend(dimension_fixes)
+        text, note_fixes = _repair_long_notes(text)
+        fixes.extend(note_fixes)
+        text, statblock_fixes = _repair_wide_statblocks(text)
+        fixes.extend(statblock_fixes)
     lines: list[str] = []
     in_fence = False
     monster_depth = 0
@@ -159,6 +402,10 @@ def validate_homebrewery_format(text: str, asset_root: Path | None = None, *, re
                     previous_trait = trait
         lines.append(line)
     result = "".join(lines)
+    if re.search(r"^```metadata\b[\s\S]*?^\s*lang:\s*['\"]?de['\"]?\s*$", result, re.MULTILINE):
+        untranslated = find_untranslated_english_lines(result, ignore_ogl=True)
+        for line_no, raw_line in untranslated[:10]:
+            errors.append(f"Line {line_no}: untranslated English text: {raw_line[:80]}")
     return FormatValidationResult(result, fixes, errors + validate_markdown(result, asset_root))
 
 

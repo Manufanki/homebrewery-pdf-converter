@@ -23,6 +23,40 @@ from homebrewery_converter.converter import TokenLimitReachedError
 
 
 class MarkdownOutputPathTests(unittest.TestCase):
+    def test_utf8_cache_and_markdown_preserve_special_characters(self):
+        from homebrewery_converter.postprocess import assemble_batches, validate_homebrewery_format
+
+        text = "\u00e4\u00fc\u00f6 \u00c4\u00dc\u00d6 \u00df \u00a9 \u201eStra\u00dfe\u201c \u2013 \u2014 \u2026 - Frage?\n"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache_path = root / "batch.json"
+            cli.atomic_write(cache_path, json.dumps({"markdown": text}, ensure_ascii=False))
+            self.assertIn(text.strip().encode("utf-8"), cache_path.read_bytes())
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            assembled = assemble_batches([cached["markdown"]])
+            output_path = root / "unicode.md"
+            cli.atomic_write(output_path, assembled)
+            restored = output_path.read_text(encoding="utf-8")
+            self.assertEqual(restored, text)
+            self.assertEqual(validate_homebrewery_format(restored, repair=True).text, text)
+            self.assertEqual(restored.count("?"), 1)
+
+    def test_manual_format_validation_wraps_long_notes_in_columns(self):
+        from homebrewery_converter.webapp import validate_markdown_file
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "long-note.md"
+            source = "{{note,wide\n##### Long note\n" + "dwarf text " * 160 + "\n}}\n"
+            path.write_text(source, encoding="utf-8")
+
+            result = validate_markdown_file(path)
+            updated = path.read_text(encoding="utf-8")
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["fixes"]), 1)
+        self.assertIn("##### Long note\n{{column-count:2\n", updated)
+        self.assertTrue(updated.endswith("}}\n}}\n"))
+
     def test_format_validation_preserves_metadata_and_reports_missing_assets(self):
         from homebrewery_converter.webapp import validate_markdown_file
 
@@ -535,6 +569,88 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
             self.assertIn(content.assets[0].path, contents[1])
             self.assertEqual(contents[2].inline_data.mime_type, "image/png")
             self.assertTrue(contents[2].inline_data.data.startswith(b"\x89PNG"))
+
+    def test_translate_batch_retries_with_feedback_when_tables_missing_or_untranslated(self):
+        from homebrewery_converter.converter import ModelRetryPolicy, translate_batch
+        from homebrewery_converter.extractor import PageContent
+
+        source_text = (
+            "2: Of Herbs and Stewed Rabbit\n1d12 (Animals)\n1. Boar\n1d12 (Plants)\n1. Wild garlic\n"
+            + ("The travellers walk along the road with the Loremaster. " * 20)
+        )
+        page = PageContent(1, source_text, b"png", ())
+        prompts_seen = []
+
+        def generate_content(*, contents, **kwargs):
+            prompts_seen.append(contents)
+            if len(prompts_seen) == 1:
+                # First response drops 1d12 (Animals) and leaves English text
+                bad_md = (
+                    "## 2: Of Herbs and Stewed Rabbit\n"
+                    "**1d12 (Plants)**\n1. Wild garlic\n"
+                    "This section presents a series of lists of suggestions for the Loremaster, each corresponding to a Journey Event."
+                )
+                return SimpleNamespace(text=json.dumps({"markdown": bad_md, "glossary_terms": []}), usage_metadata=None)
+            good_md = (
+                "## 2: Von Kräutern und geschmortem Kaninchen\n"
+                "**1d12 (Tiere)**\n1. Wildschwein\n\n"
+                "**1d12 (Pflanzen)**\n1. Bärlauch\n\n"
+                + ("Die Reisenden wandern auf der Straße gemeinsam mit dem Wissensmeister durch Mittelerde. " * 18)
+            )
+            return SimpleNamespace(text=json.dumps({"markdown": good_md, "glossary_terms": []}), usage_metadata=None)
+
+        client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+        result = translate_batch(
+            client,
+            "primary",
+            [page],
+            {},
+            "",
+            fallback_models=[],
+            retry_policy=ModelRetryPolicy(cooldown_seconds=0),
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(len(prompts_seen), 2)
+        self.assertIn("CRITICAL QUALITY CORRECTION REQUIRED", prompts_seen[1][-1])
+        self.assertIn("**1d12 (Tiere)**", result["markdown"])
+
+    def test_resume_invalidates_cached_batch_with_untranslated_english_or_missing_tables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdf_path = root / "quality.pdf"
+            with pymupdf.open() as document:
+                page = document.new_page()
+                page.insert_textbox(
+                    pymupdf.Rect(40, 80, 500, 400),
+                    "2: Of Herbs and Stewed Rabbit\n1d12 (Animals)\n1. Boar\n1d12 (Plants)\n1. Wild garlic",
+                    fontsize=11,
+                )
+                document.save(pdf_path)
+
+            good_md = (
+                "## 2: Von Kräutern und geschmortem Kaninchen\n"
+                "**1d12 (Tiere)**\n1. Wildschwein\n\n"
+                "**1d12 (Pflanzen)**\n1. Bärlauch"
+            )
+            args = build_parser().parse_args([str(pdf_path), "--resume", "--no-extract-images"])
+            with (
+                patch.object(cli, "ROOT", root),
+                patch.object(cli, "MARKDOWN_DIR", root / "markdown"),
+                patch.object(cli, "translate_batch", return_value={"markdown": good_md, "glossary_terms": [], "usage": {}}) as translate,
+            ):
+                self.assertEqual(process_pdf(pdf_path, args, None, "test-model", 1, 72), 0)
+                self.assertEqual(translate.call_count, 1)
+
+                # Corrupt cached batch with untranslated English and missing 1d12 table
+                cache_file = next((root / "markdown/.cache/quality/batches").glob("*/batch-*.json"))
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                cached["markdown"] = "## 2: Of Herbs and Stewed Rabbit\n**1d12 (Plants)**\n1. Wild garlic"
+                cache_file.write_text(json.dumps(cached), encoding="utf-8")
+
+                # Running with --resume must detect the defective cache and re-translate
+                self.assertEqual(process_pdf(pdf_path, args, None, "test-model", 1, 72), 0)
+                self.assertEqual(translate.call_count, 2)
+                self.assertIn("**1d12 (Tiere)**", (root / "markdown/quality.md").read_text(encoding="utf-8"))
 
     def test_503_overload_falls_back_to_secondary_model_and_succeeds(self):
         from homebrewery_converter.converter import translate_batch

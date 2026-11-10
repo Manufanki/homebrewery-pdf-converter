@@ -2,7 +2,8 @@ TRANSLATE_SYSTEM_PROMPT = r"""You convert user-provided PDF page material into G
 
 Rights and fidelity:
 - Process only the supplied pages. Do not invent missing rules, statistics, names, or text.
-- Preserve meaning, numerical values, dice, units, and proper nouns. Translate prose into clear German and use the supplied terminology consistently.
+- Preserve meaning, numerical values, dice, units, and proper nouns. Translate prose, headings, quotes, list items, and table entries into clear German and use the supplied terminology consistently. Do NOT leave English sentences, headings, quotes, or table rows untranslated (even if the Open Game License text itself appears, translate or preserve every section completely without dropping tables or lists).
+- Include 100% of all roll tables, numbered lists, and sub-tables (for example, if a section has both `1d12 (Animals)` and `1d12 (Plants)` tables, output BOTH tables completely). Never omit a table, column, or paragraph, and never duplicate a table from the previous page.
 - If extraction is unclear, mark the uncertainty briefly as {{note ...}} rather than guessing.
 - Do not add explanatory commentary about the conversion.
 

@@ -126,9 +126,22 @@ def _extract_image_bytes_with_transparency(
         probe_pix = fitz.Pixmap(document, xref)
         has_alpha = bool(probe_pix.alpha)
     except Exception:
-        probe_pix = None
+        try:
+            probe_pix = fitz.Pixmap(image_data)
+            has_alpha = bool(probe_pix.alpha)
+        except Exception as exc:
+            logger.warning("Skipping unreadable image xref=%s (%s): %s", xref, extension, exc)
+            return None
 
-    if extension not in {"png", "jpg", "webp", "gif", "bmp"} or has_alpha:
+    needs_conversion = extension not in {"png", "jpg", "webp", "gif", "bmp"} or has_alpha
+    if not needs_conversion:
+        try:
+            fitz.Pixmap(image_data)
+        except Exception as exc:
+            logger.warning("Image xref=%s has unreadable %s bytes; using decoded PDF pixels: %s", xref, extension, exc)
+            needs_conversion = True
+
+    if needs_conversion:
         try:
             pixmap = probe_pix or fitz.Pixmap(document, xref)
             if pixmap.colorspace is not None and pixmap.colorspace.name not in {fitz.csGRAY.name, fitz.csRGB.name}:
@@ -137,9 +150,8 @@ def _extract_image_bytes_with_transparency(
             extension = "png"
             width, height = pixmap.width, pixmap.height
         except Exception as exc:
-            if extension not in {"png", "jpg", "webp", "gif", "bmp"}:
-                logger.warning("Could not convert image xref=%s from %s to PNG: %s", xref, extension, exc)
-                return None
+            logger.warning("Could not convert image xref=%s from %s to PNG: %s", xref, extension, exc)
+            return None
 
     return image_data, extension, has_alpha, width, height
 
@@ -155,6 +167,84 @@ def _nearby_text(rect: fitz.Rect, blocks: list) -> str:
         if horizontal_overlap > 0 and gap <= 48:
             candidates.append((gap, text_rect.y0, str(block[4]).strip()))
     return " | ".join(item[2] for item in sorted(candidates)[:3])[:600]
+
+
+def _extract_ordered_page_text(page: fitz.Page, text_blocks: list | None = None) -> str:
+    rect = page.rect
+    blocks = text_blocks if text_blocks is not None else page.get_text("blocks")
+    raw_blocks: list[tuple[float, float, float, float, str]] = []
+    for block in blocks:
+        if len(block) < 7 or block[6] != 0:
+            continue
+        x0, y0, x1, y1, text = (
+            float(block[0]),
+            float(block[1]),
+            float(block[2]),
+            float(block[3]),
+            str(block[4]).strip(),
+        )
+        if not text:
+            continue
+        lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+        if not lines:
+            continue
+        cleaned_text = "\n".join(lines)
+        if y1 <= 62.0 and len(cleaned_text) < 80 and "\n" not in cleaned_text:
+            continue
+        if y0 >= rect.height - 65.0 and cleaned_text.isdigit() and len(cleaned_text) <= 4:
+            continue
+        raw_blocks.append((x0, y0, x1, y1, cleaned_text))
+
+    if not raw_blocks:
+        return page.get_text("text", sort=False).strip()
+
+    page_w = max(float(rect.width), 1.0)
+    mid_x = page_w * 0.5
+
+    def is_spanning(item: tuple[float, float, float, float, str]) -> bool:
+        x0, _, x1, _, _ = item
+        return (x1 - x0) >= page_w * 0.55 or (x0 < page_w * 0.35 and x1 > page_w * 0.65)
+
+    spanning = [item for item in raw_blocks if is_spanning(item)]
+    non_spanning = [item for item in raw_blocks if not is_spanning(item)]
+
+    def sort_column_group(
+        group: list[tuple[float, float, float, float, str]],
+    ) -> list[tuple[float, float, float, float, str]]:
+        if not group:
+            return []
+        has_left = any(item[2] <= page_w * 0.42 for item in group)
+        has_mid = any(
+            page_w * 0.33 <= (item[0] + item[2]) * 0.5 <= page_w * 0.67
+            and (item[2] - item[0]) <= page_w * 0.40
+            for item in group
+        )
+        has_right = any(item[0] >= page_w * 0.58 for item in group)
+        if has_left and has_mid and has_right:
+            def col_idx(item: tuple[float, float, float, float, str]) -> int:
+                center_x = (item[0] + item[2]) * 0.5
+                if center_x < page_w * 0.36:
+                    return 0
+                if center_x < page_w * 0.66:
+                    return 1
+                return 2
+        else:
+            def col_idx(item: tuple[float, float, float, float, str]) -> int:
+                return 0 if (item[0] + item[2]) * 0.5 < mid_x else 1
+
+        return sorted(group, key=lambda item: (col_idx(item), round(item[1], 1), round(item[0], 1)))
+
+    spanning_sorted = sorted(spanning, key=lambda item: (round(item[1], 1), round(item[0], 1)))
+    ordered: list[tuple[float, float, float, float, str]] = []
+    remaining = list(non_spanning)
+    for span_block in spanning_sorted:
+        span_y = (span_block[1] + span_block[3]) * 0.5
+        above = [item for item in remaining if (item[1] + item[3]) * 0.5 < span_y]
+        remaining = [item for item in remaining if (item[1] + item[3]) * 0.5 >= span_y]
+        ordered.extend(sort_column_group(above))
+        ordered.append(span_block)
+    ordered.extend(sort_column_group(remaining))
+    return "\n\n".join(item[4] for item in ordered)
 
 
 def _render_image_placement(image_data: bytes, transform: fitz.Matrix, rect: fitz.Rect,
@@ -334,6 +424,8 @@ def extract_page(
                      if xref > 0 else (extracted["image"], extracted.get("ext", "png"), False, width, height))
         if processed is None:
             skipped_count += 1
+            if log_callback:
+                log_callback(f"  [!] Page {page_number}: skipping unreadable artwork xref={xref}; continuing extraction.")
             continue
         image_data, extension, has_transparency, width, height = processed
         transform = fitz.Matrix(image_info.get("transform", (1, 0, 0, 1, 0, 0)))
@@ -394,7 +486,7 @@ def extract_page(
         ).tobytes("png")
         (snapshot_dir / f"page-{page_number:04d}.png").write_bytes(snapshot)
 
-    text = page.get_text("text", sort=True).strip()
+    text = _extract_ordered_page_text(page, text_blocks)
     if log_callback:
         image_summary = (
             f"{len(extracted_assets)} visible image placement(s) (skipped {skipped_count} invalid/off-page image(s))"

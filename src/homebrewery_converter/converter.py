@@ -10,6 +10,7 @@ from google import genai
 from google.genai import types
 
 from .extractor import PageContent
+from .postprocess import verify_batch_translation_completeness
 from .prompts import OUTPUT_SCHEMA, get_system_prompt
 
 
@@ -104,6 +105,10 @@ class ConversionCancelledError(ConversionPausedError):
 
 class ModelUnavailableError(ConversionPausedError):
     status = "paused_model_unavailable"
+
+
+class BatchQualityError(RuntimeError):
+    pass
 
 
 class ModelRetryPolicy:
@@ -270,6 +275,7 @@ def translate_batch(
     attempts = dict.fromkeys(candidate_models, 0)
     deadline = policy.clock() + policy.batch_retry_seconds
     last_error: Exception | None = None
+    quality_feedback = ""
 
     while policy.clock() < deadline:
         if cancel_check and cancel_check():
@@ -295,10 +301,11 @@ def translate_batch(
         if event_callback:
             event_callback({"status": "translating", "model": active_model})
         started = time.perf_counter()
+        request_contents = [*contents, quality_feedback] if quality_feedback else contents
         try:
             response = client.models.generate_content(
                 model=active_model,
-                contents=contents,
+                contents=request_contents,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=OUTPUT_SCHEMA,
@@ -317,6 +324,22 @@ def translate_batch(
             terms = result.get("glossary_terms", [])
             if not isinstance(markdown, str) or not isinstance(terms, list):
                 raise ValueError("Gemini response did not match the expected output fields.")
+
+            quality_issues = verify_batch_translation_completeness(
+                [page.text for page in pages],
+                markdown,
+                mode=mode,
+                target_language=target_language,
+            )
+            if quality_issues:
+                issue_summary = " | ".join(quality_issues)
+                quality_feedback = (
+                    "CRITICAL QUALITY CORRECTION REQUIRED:\n"
+                    f"A previous draft failed automated completeness/translation verification: {issue_summary}\n"
+                    f"Ensure 100% of all text, headings, quotes, and roll tables (including every d6/d8/d10/d12/d20 table) "
+                    f"are included and translated into {target_language}."
+                )
+                raise BatchQualityError(issue_summary)
 
             usage_meta = getattr(response, "usage_metadata", None)
             usage_info = {
@@ -337,28 +360,43 @@ def translate_batch(
         except Exception as error:
             last_error = error
             code, error_text = _extract_error_code_and_text(error)
+            is_quality = isinstance(error, BatchQualityError)
             is_quota = is_quota_or_token_limit_error(error)
             is_not_found = is_model_not_found_or_deprecated_error(error)
             is_timeout = isinstance(error, (TimeoutError, httpx.TimeoutException)) or code == 504
             is_overload = is_overload_or_unavailable_error(error) or isinstance(error, httpx.TransportError)
             lowered = error_text.lower()
             hard_quota = is_quota and any(marker in lowered for marker in ("per day", "per_day", "perday", "daily", "rpd", "tpd"))
-            if not (is_quota or is_not_found or is_timeout or is_overload):
+            if not (is_quality or is_quota or is_not_found or is_timeout or is_overload):
                 raise
-            reason = "quota" if is_quota else "unavailable" if is_not_found else "timeout" if is_timeout else "overload"
+            reason = (
+                "quality"
+                if is_quality
+                else "quota"
+                if is_quota
+                else "unavailable"
+                if is_not_found
+                else "timeout"
+                if is_timeout
+                else "overload"
+            )
             retry_after = 0.0
             headers = getattr(getattr(error, "response", None), "headers", {})
             try:
                 retry_after = float(headers.get("Retry-After", 0))
             except (ValueError, TypeError):
                 pass
-            policy.fail(active_model, reason, permanent=hard_quota or is_not_found, retry_after=retry_after)
+            if is_quality:
+                policy.last_failures[active_model] = reason
+            else:
+                policy.fail(active_model, reason, permanent=hard_quota or is_not_found, retry_after=retry_after)
             candidate_models.remove(active_model)
             candidate_models.append(active_model)
             if log_callback:
                 log_callback(
                     f"  [!] {active_model}: {reason} ({code or type(error).__name__}); "
-                    f"{'skipping for this session' if active_model in policy.blocked else 'cooling down'} and trying another eligible model."
+                    f"{'skipping for this session' if active_model in policy.blocked else 'retrying with feedback' if is_quality else 'cooling down'} "
+                    "and trying another eligible model."
                 )
             if event_callback:
                 event_callback({"status": f"retrying_{reason}", "model": active_model, "message": error_text})

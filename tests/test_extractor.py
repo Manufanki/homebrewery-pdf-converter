@@ -8,6 +8,38 @@ from homebrewery_converter.extractor import extract_page, _render_image_placemen
 
 
 class ExtractorTests(unittest.TestCase):
+    def test_recovers_corrupt_jpeg_bytes_from_decodable_pdf_pixels(self) -> None:
+        with pymupdf.open() as document:
+            page = document.new_page(width=400, height=400)
+            image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 100), False)
+            image.clear_with(120)
+            xref = page.insert_image(pymupdf.Rect(40, 80, 140, 180), stream=image.tobytes("png"))
+            with self.assertLogs("homebrewery_converter", level="WARNING"):
+                processed = _extract_image_bytes_with_transparency(
+                    document, xref, 0, {"image": b"\xdb\x09not-a-jpeg", "ext": "jpeg", "width": 100, "height": 100})
+        self.assertIsNotNone(processed)
+        image_data, extension, has_alpha, width, height = processed
+        self.assertEqual((extension, has_alpha, width, height), ("png", False, 100, 100))
+        self.assertEqual(pymupdf.Pixmap(image_data).pixel(50, 50), (120, 120, 120))
+
+    def test_skips_undecodable_embedded_jpeg_bytes(self) -> None:
+        with pymupdf.open() as document, self.assertLogs("homebrewery_converter", level="WARNING") as logs:
+            document.new_page()
+            processed = _extract_image_bytes_with_transparency(
+                document, 999999, 0, {"image": b"\xdb\x09not-a-jpeg", "ext": "jpeg", "width": 100, "height": 100})
+        self.assertIsNone(processed)
+        self.assertIn("Skipping unreadable image xref=999999", logs.output[0])
+
+    def test_uses_decodable_image_bytes_when_pdf_pixmap_fails(self) -> None:
+        image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 100), False)
+        image.clear_with(120)
+        image_data = image.tobytes("png")
+        with pymupdf.open() as document:
+            document.new_page()
+            processed = _extract_image_bytes_with_transparency(
+                document, 999999, 0, {"image": image_data, "ext": "png", "width": 100, "height": 100})
+        self.assertEqual(processed, (image_data, "png", False, 100, 100))
+
     def test_excludes_page_background_beneath_prose_and_portraits(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -277,6 +309,55 @@ class ExtractorTests(unittest.TestCase):
             self.assertEqual(content.asset_links, ())
             self.assertEqual(content.assets, ())
             document.close()
+
+    def test_multi_column_text_extraction_preserves_reading_order_and_all_tables(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            with pymupdf.open() as document:
+                page = document.new_page(width=600, height=800)
+                # Running header and footer page number should be filtered out
+                page.insert_text((220, 40), "The Road Goes Ever On", fontsize=10)
+                page.insert_text((300, 770), "4", fontsize=10)
+                # Left column: title, quote, and 1d12 (Animals) table at bottom
+                page.insert_textbox(
+                    pymupdf.Rect(40, 100, 280, 260),
+                    "Events Expanded\nIt is a dangerous business going out your door.",
+                    fontsize=11,
+                )
+                page.insert_textbox(
+                    pymupdf.Rect(40, 500, 280, 700),
+                    "2: Of Herbs and Stewed Rabbit\n1d12 (Animals)\n1. Boar\n2. Goat/sheep\n12. Wood pigeon/wild fowl",
+                    fontsize=10,
+                )
+                # Right column: 1d12 (Plants) at top and 5: Agents of the Enemy at bottom
+                page.insert_textbox(
+                    pymupdf.Rect(310, 90, 560, 300),
+                    "1d12 (Plants)\n1. Wild garlic/wild onions\n2. Wild potatoes/turnips\n12. Duckweed/chickweed",
+                    fontsize=10,
+                )
+                page.insert_textbox(
+                    pymupdf.Rect(310, 500, 560, 700),
+                    "5: Agents of the Enemy\n1d10\n1. Spying Crebain",
+                    fontsize=10,
+                )
+                content = extract_page(
+                    document,
+                    0,
+                    root / "assets" / "sample",
+                    root / "snapshots",
+                    "sample",
+                    72,
+                    {},
+                    extract_images=False,
+                    render_snapshot=False,
+                )
+
+            self.assertNotIn("The Road Goes Ever On", content.text)
+            self.assertIn("1d12 (Animals)", content.text)
+            self.assertIn("1d12 (Plants)", content.text)
+            self.assertLess(content.text.index("Events Expanded"), content.text.index("1d12 (Animals)"))
+            self.assertLess(content.text.index("1d12 (Animals)"), content.text.index("1d12 (Plants)"))
+            self.assertLess(content.text.index("1d12 (Plants)"), content.text.index("5: Agents of the Enemy"))
 
 
 if __name__ == "__main__":

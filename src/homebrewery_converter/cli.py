@@ -18,8 +18,8 @@ from dotenv import load_dotenv
 from google import genai
 
 from .converter import ConversionPausedError, ModelRetryPolicy, DEFAULT_MODEL, normalize_model_name, translate_batch
-from .extractor import PageContent, ExtractedAsset, extract_page
-from .postprocess import assemble_batches, validate_markdown, apply_image_dimensions
+from .extractor import PageContent, ExtractedAsset, extract_page, _extract_ordered_page_text
+from .postprocess import assemble_batches, validate_markdown, apply_image_dimensions, verify_batch_translation_completeness
 from .templates import list_templates
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -303,16 +303,38 @@ def process_pdf(
                 )
                 return EXIT_CANCELLED
 
+            use_cached_batch = False
             if args.resume and not args.force and batch_cache.is_file():
-                result = json.loads(batch_cache.read_text(encoding="utf-8"))
-                usage = result.get("usage", {})
-                total_prompt_tokens += int(usage.get("prompt_tokens", 0) or 0)
-                total_output_tokens += int(usage.get("output_tokens", 0) or 0)
-                emit_log(
-                    f"[Batch {batch_number}/{batch_count}] Using cached result for pages {first_page}-{last_page} "
-                    f"({batch_cache.name})"
+                cached_result = json.loads(batch_cache.read_text(encoding="utf-8"))
+                cached_markdown = cached_result.get("markdown", "")
+                source_texts = [_extract_ordered_page_text(document.load_page(idx)) for idx in batch_indices]
+                cached_issues = (
+                    verify_batch_translation_completeness(
+                        source_texts,
+                        cached_markdown,
+                        mode=mode,
+                        target_language=target_language,
+                    )
+                    if isinstance(cached_markdown, str)
+                    else ["Invalid cached markdown."]
                 )
-            else:
+                if cached_issues:
+                    emit_log(
+                        f"[Batch {batch_number}/{batch_count}] Cached pages {first_page}-{last_page} failed quality check "
+                        f"({' | '.join(cached_issues)}); regenerating batch...",
+                        level="WARN",
+                    )
+                else:
+                    result = cached_result
+                    use_cached_batch = True
+                    usage = result.get("usage", {})
+                    total_prompt_tokens += int(usage.get("prompt_tokens", 0) or 0)
+                    total_output_tokens += int(usage.get("output_tokens", 0) or 0)
+                    emit_log(
+                        f"[Batch {batch_number}/{batch_count}] Using cached result for pages {first_page}-{last_page} "
+                        f"({batch_cache.name})"
+                    )
+            if not use_cached_batch:
                 if token_budget > 0 and (total_prompt_tokens + total_output_tokens) >= token_budget:
                     msg = (
                         f"Configured token budget ({token_budget:,} tokens) reached before pages "
