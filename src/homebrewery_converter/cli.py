@@ -19,7 +19,9 @@ from google import genai
 
 from .converter import ConversionPausedError, ModelRetryPolicy, DEFAULT_MODEL, normalize_model_name, translate_batch
 from .extractor import PageContent, ExtractedAsset, extract_page, _extract_ordered_page_text
-from .postprocess import assemble_batches, validate_markdown, apply_image_dimensions, verify_batch_translation_completeness
+from .postprocess import assemble_batches, validate_homebrewery_format, apply_image_dimensions, verify_batch_translation_completeness
+from .pricing import add_model_usage
+from .prompts import DEFAULT_PROMPT_PROFILE, PROMPT_PROFILES, get_prompt_profile
 from .templates import list_templates
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -82,7 +84,7 @@ def _batch_cache_filename(first_page: int, last_page: int, mode: str) -> str:
 
 
 def _cache_settings(manifest: dict) -> dict:
-    return {
+    settings = {
         key: manifest.get(key, default)
         for key, default in {
             "source": None, "source_size": None, "source_mtime_ns": None,
@@ -90,6 +92,12 @@ def _cache_settings(manifest: dict) -> dict:
             "extract_images": True, "use_softmask": True, "target_language": "German",
         }.items()
     }
+    prompt_profile_id = str(manifest.get("prompt_profile_id", DEFAULT_PROMPT_PROFILE))
+    prompt_profile_version = int(manifest.get("prompt_profile_version", 1))
+    if prompt_profile_id != DEFAULT_PROMPT_PROFILE or prompt_profile_version != 1:
+        settings["prompt_profile_id"] = prompt_profile_id
+        settings["prompt_profile_version"] = prompt_profile_version
+    return settings
 
 
 def _save_run_state(
@@ -113,6 +121,8 @@ def _save_run_state(
     last_error: str | None = None,
     template: str | None = None,
     use_softmask: bool = True,
+    prompt_profile_id: str = DEFAULT_PROMPT_PROFILE,
+    prompt_profile_version: int = 1,
 ) -> None:
     state = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -134,6 +144,8 @@ def _save_run_state(
         "total_output_tokens": total_output_tokens,
         "total_tokens": total_prompt_tokens + total_output_tokens,
         "last_error": last_error,
+        "prompt_profile_id": prompt_profile_id,
+        "prompt_profile_version": prompt_profile_version,
     }
     if template is not None:
         state["template"] = template
@@ -162,6 +174,7 @@ def process_pdf(
     use_softmask = bool(getattr(args, "use_softmask", True))
     policy = retry_policy or ModelRetryPolicy()
     template = getattr(args, "template", None)
+    prompt_profile = get_prompt_profile(getattr(args, "prompt_style", DEFAULT_PROMPT_PROFILE))
     lang_code = "de" if mode == "translate" and target_language.strip().lower() in {"german", "de", "deutsch"} else "en"
 
     def emit_log(msg: str, *, level: str = "INFO", stream=None) -> None:
@@ -190,6 +203,16 @@ def process_pdf(
             mode=mode,
         )
         brew_title = output_path.stem if template else None
+        validation_path = output_path.with_suffix(".validation.json")
+        validation_report = {
+            "source": str(pdf_path.resolve()),
+            "output": str(output_path),
+            "mode": mode,
+            "target_language": target_language,
+            "policy": "advisory",
+            "batches": [],
+            "document_issues": [],
+        }
 
         mode_label = (
             f"Translate & Convert (-> {target_language})"
@@ -221,6 +244,8 @@ def process_pdf(
             "mode": mode,
             "extract_images": extract_images,
             "use_softmask": use_softmask if extract_images else True,
+            "prompt_profile_id": prompt_profile.id,
+            "prompt_profile_version": prompt_profile.version,
         }
         if mode == "translate" and target_language != "German":
             manifest["target_language"] = target_language
@@ -251,6 +276,7 @@ def process_pdf(
         batch_count = (len(selected_indices) + batch_size - 1) // batch_size
         total_prompt_tokens = 0
         total_output_tokens = 0
+        model_usage: dict[str, dict] = {}
         total_extracted_images = 0
 
         if progress_callback:
@@ -261,7 +287,10 @@ def process_pdf(
                     "completed_batches": 0,
                     "total_batches": batch_count,
                     "current_pages": f"{selected_indices[0] + 1}-{selected_indices[-1] + 1}",
+                    "input_tokens": 0,
+                    "output_tokens": 0,
                     "total_tokens": 0,
+                    "model_usage": {},
                     "output_file": output_path.name,
                 }
             )
@@ -300,6 +329,8 @@ def process_pdf(
                     lang=lang_code,
                     use_softmask=use_softmask,
                     paused_status="paused_user",
+                    prompt_profile_id=prompt_profile.id,
+                    prompt_profile_version=prompt_profile.version,
                 )
                 return EXIT_CANCELLED
 
@@ -318,22 +349,31 @@ def process_pdf(
                     if isinstance(cached_markdown, str)
                     else ["Invalid cached markdown."]
                 )
-                if cached_issues:
-                    emit_log(
-                        f"[Batch {batch_number}/{batch_count}] Cached pages {first_page}-{last_page} failed quality check "
-                        f"({' | '.join(cached_issues)}); regenerating batch...",
-                        level="WARN",
-                    )
-                else:
-                    result = cached_result
-                    use_cached_batch = True
-                    usage = result.get("usage", {})
-                    total_prompt_tokens += int(usage.get("prompt_tokens", 0) or 0)
-                    total_output_tokens += int(usage.get("output_tokens", 0) or 0)
-                    emit_log(
-                        f"[Batch {batch_number}/{batch_count}] Using cached result for pages {first_page}-{last_page} "
-                        f"({batch_cache.name})"
-                    )
+                if not isinstance(cached_markdown, str):
+                    raise ValueError(f"Invalid cached Markdown in {batch_cache}; cache preserved without regeneration.")
+                result = cached_result
+                result.setdefault("original_markdown", cached_markdown)
+                result["validation_issues"] = cached_issues
+                use_cached_batch = True
+                atomic_write(batch_cache, json.dumps(result, ensure_ascii=False, indent=2))
+                usage = result.get("usage", {})
+                total_prompt_tokens += int(usage.get("prompt_tokens", 0) or 0)
+                total_output_tokens += int(usage.get("output_tokens", 0) or 0)
+                add_model_usage(
+                    model_usage,
+                    str(usage.get("model_used") or model),
+                    int(usage.get("prompt_tokens", 0) or 0),
+                    int(usage.get("output_tokens", 0) or 0),
+                    (
+                        int(usage["cached_input_tokens"])
+                        if usage.get("cached_input_tokens") is not None
+                        else None
+                    ),
+                )
+                emit_log(
+                    f"[Batch {batch_number}/{batch_count}] Using cached result for pages {first_page}-{last_page} "
+                    f"({batch_cache.name})"
+                )
             if not use_cached_batch:
                 if token_budget > 0 and (total_prompt_tokens + total_output_tokens) >= token_budget:
                     msg = (
@@ -364,6 +404,8 @@ def process_pdf(
                         template=template,
                         lang=lang_code,
                         paused_status="paused_budget",
+                        prompt_profile_id=prompt_profile.id,
+                        prompt_profile_version=prompt_profile.version,
                     )
                     if progress_callback:
                         progress_callback({"type": "progress", "status": "paused_budget", "message": msg})
@@ -378,7 +420,10 @@ def process_pdf(
                             "completed_batches": batch_number - 1,
                             "total_batches": batch_count,
                             "current_pages": f"{first_page}-{last_page}",
+                            "input_tokens": total_prompt_tokens,
+                            "output_tokens": total_output_tokens,
                             "total_tokens": total_prompt_tokens + total_output_tokens,
+                            "model_usage": model_usage,
                             "output_file": output_path.name,
                         }
                     )
@@ -413,7 +458,10 @@ def process_pdf(
                             "completed_batches": batch_number - 1,
                             "total_batches": batch_count,
                             "current_pages": f"{first_page}-{last_page}",
+                            "input_tokens": total_prompt_tokens,
+                            "output_tokens": total_output_tokens,
                             "total_tokens": total_prompt_tokens + total_output_tokens,
+                            "model_usage": model_usage,
                             "output_file": output_path.name,
                         }
                     )
@@ -430,6 +478,7 @@ def process_pdf(
                         retry_policy=policy,
                         cancel_check=cancel_check,
                         event_callback=(lambda event: progress_callback({"type": "progress", **event})) if progress_callback else None,
+                        prompt_profile_id=prompt_profile.id,
                     )
                 except ConversionPausedError as limit_error:
                     if progress_callback:
@@ -462,10 +511,14 @@ def process_pdf(
                         lang=lang_code,
                         use_softmask=use_softmask,
                         paused_status=limit_error.status,
+                        prompt_profile_id=prompt_profile.id,
+                        prompt_profile_version=prompt_profile.version,
                     )
                     return EXIT_CANCELLED if limit_error.status == "paused_user" else EXIT_TOKEN_LIMIT_PAUSED
 
                 batch_assets = [asset for page in pages for asset in page.assets]
+                result.setdefault("original_markdown", result.get("markdown", ""))
+                atomic_write(batch_cache, json.dumps(result, ensure_ascii=False, indent=2))
                 result["artwork_metadata"] = [asdict(asset) for asset in batch_assets]
                 result["markdown"] = apply_image_dimensions(result["markdown"], batch_assets)
                 atomic_write(batch_cache, json.dumps(result, ensure_ascii=False, indent=2))
@@ -476,6 +529,17 @@ def process_pdf(
                 elapsed_s = float(usage.get("elapsed_seconds", 0.0) or 0.0)
                 total_prompt_tokens += p_tok
                 total_output_tokens += o_tok
+                add_model_usage(
+                    model_usage,
+                    str(usage.get("model_used") or model),
+                    p_tok,
+                    o_tok,
+                    (
+                        int(usage["cached_input_tokens"])
+                        if usage.get("cached_input_tokens") is not None
+                        else None
+                    ),
+                )
 
                 new_terms_count = 0
                 if mode == "translate":
@@ -523,7 +587,24 @@ def process_pdf(
                     atomic_write(batch_cache, json.dumps(result, ensure_ascii=False, indent=2))
                 markdown = sized_markdown
             batch_results.append(markdown)
-            previous_context = markdown[-2500:]
+            previous_context = markdown[-prompt_profile.continuity_context_chars:]
+            issues = list(dict.fromkeys([
+                *result.get("validation_issues", []),
+                *validate_homebrewery_format(result.get("original_markdown", markdown), MARKDOWN_DIR).errors,
+            ]))
+            validation_report["batches"].append({
+                "pages": [index + 1 for index in batch_indices],
+                "model": result.get("usage", {}).get("model_used", model),
+                "cache": str(batch_cache.relative_to(MARKDOWN_DIR)),
+                "usage": result.get("usage", {}),
+                "issues": issues,
+            })
+            if issues:
+                emit_log(
+                    f"[Batch {batch_number}/{batch_count}] Validation warnings for pages {first_page}-{last_page} "
+                    f"(output preserved, no regeneration): {' | '.join(issues)}",
+                    level="WARN",
+                )
 
             # Continuously write the assembled Markdown after each batch so progress is always on disk
             partial_assembled = assemble_batches(
@@ -533,6 +614,8 @@ def process_pdf(
                 lang=lang_code,
             )
             atomic_write(output_path, partial_assembled)
+            validation_report["document_issues"] = validate_homebrewery_format(partial_assembled, MARKDOWN_DIR).errors
+            atomic_write(validation_path, json.dumps(validation_report, ensure_ascii=False, indent=2))
             next_page_num = (
                 selected_indices[offset + batch_size] + 1
                 if (offset + batch_size) < len(selected_indices)
@@ -557,6 +640,8 @@ def process_pdf(
                 next_page=next_page_num,
                 template=template,
                 use_softmask=use_softmask,
+                prompt_profile_id=prompt_profile.id,
+                prompt_profile_version=prompt_profile.version,
             )
             if progress_callback:
                 progress_callback(
@@ -567,7 +652,10 @@ def process_pdf(
                         "total_batches": batch_count,
                         "current_pages": f"{first_page}-{last_page}",
                         "next_page": next_page_num,
+                        "input_tokens": total_prompt_tokens,
+                        "output_tokens": total_output_tokens,
                         "total_tokens": total_prompt_tokens + total_output_tokens,
+                        "model_usage": model_usage,
                         "output_file": output_path.name,
                     }
                 )
@@ -579,7 +667,9 @@ def process_pdf(
             lang=lang_code,
         )
         atomic_write(output_path, assembled)
-        errors = validate_markdown(assembled, MARKDOWN_DIR)
+        errors = validate_homebrewery_format(assembled, MARKDOWN_DIR).errors
+        validation_report["document_issues"] = errors
+        atomic_write(validation_path, json.dumps(validation_report, ensure_ascii=False, indent=2))
 
     total_elapsed = time.perf_counter() - run_started
     emit_log("-" * 72)
@@ -589,12 +679,13 @@ def process_pdf(
         f"({total_prompt_tokens:,} prompt + {total_output_tokens:,} output)"
     )
     emit_log(f"Wrote {output_path.relative_to(ROOT)}")
+    emit_log(f"Validation report: {validation_path.relative_to(ROOT)}")
     if errors:
         emit_log("Validation warnings:", level="WARN", stream=sys.stderr)
         for error in errors:
-            print(f"- {error}", file=sys.stderr)
-        return 2
-    emit_log("Structural validation passed.")
+            emit_log(f"- {error}", level="WARN", stream=sys.stderr)
+    else:
+        emit_log("Structural validation passed.")
     return 0
 
 
@@ -621,6 +712,8 @@ def _save_partial_progress(
     template: str | None = None,
     lang: str = "de",
     use_softmask: bool = True,
+    prompt_profile_id: str = DEFAULT_PROMPT_PROFILE,
+    prompt_profile_version: int = 1,
     paused_status: str = "paused_token_limit",
 ) -> None:
     if batch_results:
@@ -656,6 +749,8 @@ def _save_partial_progress(
         last_error=reason,
         template=template,
         use_softmask=use_softmask,
+        prompt_profile_id=prompt_profile_id,
+        prompt_profile_version=prompt_profile_version,
     )
     pages_arg = f" --pages {selected_indices[0] + 1}-{selected_indices[-1] + 1}" if selected_indices else ""
     mode_arg = f" --mode {mode}" if mode != "translate" else ""
@@ -954,6 +1049,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.set_defaults(use_softmask=True)
     parser.add_argument("--batch-size", type=int, default=int(os.getenv("BATCH_SIZE", "3")))
     parser.add_argument("--model", default=os.getenv("GEMINI_MODEL", DEFAULT_MODEL))
+    parser.add_argument(
+        "--prompt-style",
+        choices=tuple(PROMPT_PROFILES),
+        default=DEFAULT_PROMPT_PROFILE,
+        help="PDF layout/content prompt profile (default: generic)",
+    )
     parser.add_argument("--dpi", type=int, default=int(os.getenv("RENDER_DPI", "140")))
     parser.add_argument(
         "--template",

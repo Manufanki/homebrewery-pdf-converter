@@ -98,6 +98,33 @@ class PostprocessTests(unittest.TestCase):
         text = "```md\n![Art](assets/art.png)\n```\n![Other](https://example.com/art.png)\n"
         self.assertEqual(apply_image_dimensions(text, [asset]), text)
 
+    def test_format_repair_adds_multiply_blendmode_to_all_images(self):
+        text = (
+            "![First](first.png)\n"
+            "![Second](second.png) {width:100px,blendmode:screen,float:right}\n"
+            "```md\n![Example](example.png)\n```\n"
+        )
+
+        result = validate_homebrewery_format(text, repair=True)
+
+        self.assertEqual(
+            result.text,
+            "![First](first.png) {blendmode:multiply}\n"
+            "![Second](second.png) {width:100px,blendmode:multiply,float:right}\n"
+            "```md\n![Example](example.png)\n```\n",
+        )
+        self.assertEqual(len(result.fixes), 2)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(validate_homebrewery_format(result.text, repair=True).fixes, [])
+
+    def test_format_validation_flags_images_without_multiply_blendmode(self):
+        errors = validate_homebrewery_format(
+            "![First](first.png)\n![Second](second.png) {blendmode:screen}"
+        ).errors
+
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all("blendmode:multiply" in error for error in errors))
+
     def test_reused_image_preserves_each_occurrence_size(self):
         small = ExtractedAsset("assets/art.png", 100, 100, 100, 100, 20, 40, "133px", False)
         large = ExtractedAsset("assets/art.png", 100, 100, 200, 200, 40, 80, "267px", False)

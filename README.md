@@ -21,15 +21,17 @@ Set `GEMINI_API_KEY` in `.env`. Do not commit or share that file. `GEMINI_MODEL`
 
 The default fallback pool uses models with nonzero limits in the provided account screenshot: Gemini 3.5 Flash Lite, 3.6 Flash, 3.1 Flash Lite, 3 Flash (preview API ID), 2.5 Flash Lite, and 3.8 Flash. This is configuration, not a guarantee of current availability or remaining quota. Models that return 404 are skipped for the session. Override the ordered pool with comma-separated `GEMINI_FALLBACK_MODELS`; the chosen primary is first, and `.env`'s primary is not inserted behind it.
 
-Defaults: 90-second SDK request timeout, 60-second per-model cooldown, two attempts per model per batch, and a 300-second overall batch retry window. Configure timings with `GEMINI_REQUEST_TIMEOUT_SECONDS`, `GEMINI_MODEL_COOLDOWN_SECONDS`, and `GEMINI_BATCH_RETRY_SECONDS`. SDK automatic retries are disabled so the converter controls the retry budget. Numeric `Retry-After` headers extend the model's cooldown when necessary.
+Defaults: 300-second SDK request timeout, 60-second per-model cooldown, two attempts per model per batch, and a 900-second overall batch retry window. Configure timings with `GEMINI_REQUEST_TIMEOUT_SECONDS`, `GEMINI_MODEL_COOLDOWN_SECONDS`, and `GEMINI_BATCH_RETRY_SECONDS`. SDK automatic retries are disabled so the converter controls the retry budget. Numeric `Retry-After` headers extend the model's cooldown when necessary.
 
-Overload, timeout, and temporary rate/token-limit errors try another eligible model immediately. Daily model quota exhaustion skips that model for the rest of the session instead of stopping conversion. A successful fallback remains preferred for later batches. Project/account billing failures cannot be solved by switching models. When no eligible model succeeds before the deadline, completed batches remain saved, with distinct `paused_quota`, `paused_overload`, `paused_timeout`, or `paused_model_unavailable` statuses; user pauses are `paused_user`. A manually configured `--token-limit` remains a session spending cap and pauses as `paused_budget`, rather than bypassing that cap with a fallback.
+Overload, timeout, and temporary rate/token-limit errors retry the chosen primary model first, honoring its cooldown and all configured attempts before trying a fallback. Daily model quota exhaustion and 404 failures skip the unusable model for the rest of the session immediately. A successful fallback does not replace the chosen primary: subsequent batches try the primary again unless it is permanently blocked. If the primary's cooldown exceeds the remaining batch retry window, conversion pauses instead of downgrading just to avoid waiting. Project/account billing failures cannot be solved by switching models. When no eligible model succeeds before the deadline, completed batches remain saved, with distinct `paused_quota`, `paused_overload`, `paused_timeout`, or `paused_model_unavailable` statuses; user pauses are `paused_user`. A manually configured `--token-limit` remains a session spending cap and pauses as `paused_budget`, rather than bypassing that cap with a fallback.
+
+Translation, completeness, and format validation is advisory: warnings never reject an output, trigger a paid retry, switch models, or regenerate cached batches on resume. The original Markdown and raw model response are retained in each new batch cache before formatting. A sibling `<output-name>.validation.json` report is updated after every completed batch, recording source pages, the actual model, usage, cache location, and validation issues, plus final-document issues. Review these reports manually or in a later automated correction process; conversion completion does not mean the text has passed every quality check. `--force` still explicitly requests regeneration.
 
 ## Convert (Web UI or CLI)
 
 ### Web Studio UI (Recommended)
 
-Launch the local web dashboard to select PDFs from `pdf/`, choose page ranges (`From Page` / `To Page`), select the **Erebor Adventures** design template, watch a real-time progress bar and token/fallback log, and open converted Markdown files directly in Homebrewery:
+Launch the local web dashboard to select PDFs from `pdf/`, choose page ranges (`From Page` / `To Page`), choose a **Prompt Style** independently from the **Visual Design Template**, watch a real-time progress bar and token/fallback log, and open converted Markdown files directly in Homebrewery:
 
 ```powershell
 python convert.py --ui
@@ -37,6 +39,8 @@ python convert.py --ui
 ```
 
 The Web Studio opens at `http://127.0.0.1:8050`. You can also apply the **Erebor Adventures** CSS template to any existing Markdown file in `markdown/` with one click.
+
+**Prompt Style** defaults to **Generic PDF**. Choose **Adventures in Middle-earth** for additional guidance on its note/sidebar layouts and continuity when a note interrupts prose across page or batch boundaries. Prompt style affects Gemini instructions; the visual design template only affects the generated document's CSS metadata. Profile-specific batches use separate caches, while existing profile-less caches remain compatible with Generic.
 
 The **Force** checkbox beside **Start Conversion** ignores cached batches and regenerates the selected pages; leave it unchecked to resume using saved batches. Force can incur additional API usage. While a job runs, the button becomes **Stop Conversion**, then **Stopping...** until the current request or processing step finishes and completed work is saved.
 
@@ -62,6 +66,9 @@ python convert.py --ui
 # Translate & convert a page slice with the Erebor Adventures design template
 python convert.py "pdf\ereboradventures.pdf" --pages 1-5 --template erebor
 
+# Use the Adventures in Middle-earth PDF prompt profile
+python convert.py "pdf\ereboradventures.pdf" --pages 1-5 --prompt-style adventures-in-middle-earth
+
 # Convert only (keep original language, no translation)
 python convert.py "pdf\your-authorized-source.pdf" --pages 1-5 --mode convert
 
@@ -72,7 +79,7 @@ python convert.py "pdf\your-authorized-source.pdf" --pages 1-5 --no-extract-imag
 python convert.py "pdf\your-authorized-source.pdf" --pages 1-5 --resume
 ```
 
-The positional PDF can be anywhere. `--all` processes every `*.pdf` in `pdf/`. Use `--mode translate|convert`, `--target-lang`, `--batch-size`, `--token-limit`, and `--model` to override settings. `--force` ignores saved batch results and regenerates them. `--pages` uses one-based inclusive page numbers.
+The positional PDF can be anywhere. `--all` processes every `*.pdf` in `pdf/`. Use `--mode translate|convert`, `--target-lang`, `--batch-size`, `--token-limit`, `--model`, and `--prompt-style generic|adventures-in-middle-earth` to override settings. `--force` ignores saved batch results and regenerates them. `--pages` uses one-based inclusive page numbers.
 
 ### Detailed Console Logs, Image Transparency & Scale, and Token-Limit Auto-Save
 

@@ -23,6 +23,89 @@ from homebrewery_converter.converter import TokenLimitReachedError
 
 
 class MarkdownOutputPathTests(unittest.TestCase):
+    def test_generic_prompt_style_preserves_legacy_cache_identity(self):
+        legacy_manifest = {
+            "source": "book.pdf",
+            "source_size": 100,
+            "source_mtime_ns": 200,
+            "model": "gemini-3.5-flash-lite",
+            "render_dpi": 140,
+            "mode": "translate",
+            "extract_images": True,
+            "use_softmask": True,
+            "target_language": "German",
+        }
+        generic_manifest = {
+            **legacy_manifest,
+            "prompt_profile_id": "generic",
+            "prompt_profile_version": 1,
+        }
+        aim_manifest = {
+            **legacy_manifest,
+            "prompt_profile_id": "adventures-in-middle-earth",
+            "prompt_profile_version": 1,
+        }
+
+        self.assertEqual(cli._cache_settings(legacy_manifest), cli._cache_settings(generic_manifest))
+        self.assertNotEqual(cli._cache_settings(legacy_manifest), cli._cache_settings(aim_manifest))
+        self.assertEqual(build_parser().parse_args(["book.pdf"]).prompt_style, "generic")
+
+    def test_prompt_style_cache_isolation_and_same_profile_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdf_path = root / "book.pdf"
+            with pymupdf.open() as document:
+                document.new_page().insert_text((72, 72), "Page one source text")
+                document.save(pdf_path)
+
+            model_calls = []
+
+            def fake_translate(_client, _model, _pages, _glossary, _context, **kwargs):
+                model_calls.append(kwargs["prompt_profile_id"])
+                return {"markdown": "# Converted", "glossary_terms": [], "usage": {}}
+
+            generic_args = build_parser().parse_args([
+                str(pdf_path), "--no-extract-images", "--prompt-style", "generic",
+            ])
+            aim_args = build_parser().parse_args([
+                str(pdf_path), "--no-extract-images", "--prompt-style", "adventures-in-middle-earth", "--resume",
+            ])
+            with patch.object(cli, "ROOT", root), patch.object(cli, "MARKDOWN_DIR", root / "markdown"), patch.object(cli, "translate_batch", side_effect=fake_translate):
+                self.assertEqual(process_pdf(pdf_path, generic_args, None, "test", 1, 72), 0)
+                self.assertEqual(process_pdf(pdf_path, aim_args, None, "test", 1, 72), 0)
+                self.assertEqual(process_pdf(pdf_path, aim_args, None, "test", 1, 72), 0)
+
+            self.assertEqual(model_calls, ["generic", "adventures-in-middle-earth"])
+
+    def test_adventures_in_middle_earth_uses_larger_batch_continuity_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdf_path = root / "two-pages.pdf"
+            with pymupdf.open() as document:
+                document.new_page().insert_text((72, 72), "First source page")
+                document.new_page().insert_text((72, 72), "Second source page")
+                document.save(pdf_path)
+
+            first_markdown = "# First page\n" + ("continuity text " * 500)
+            calls = []
+
+            def fake_translate(_client, _model, pages, _glossary, previous_context, **kwargs):
+                calls.append((pages[0].page_number, previous_context, kwargs["prompt_profile_id"]))
+                markdown = first_markdown if pages[0].page_number == 1 else "# Second page"
+                return {"markdown": markdown, "glossary_terms": [], "usage": {}}
+
+            args = build_parser().parse_args([
+                str(pdf_path), "--batch-size", "1", "--no-extract-images",
+                "--prompt-style", "adventures-in-middle-earth",
+            ])
+            with patch.object(cli, "ROOT", root), patch.object(cli, "MARKDOWN_DIR", root / "markdown"), patch.object(cli, "translate_batch", side_effect=fake_translate):
+                self.assertEqual(process_pdf(pdf_path, args, None, "test", 1, 72), 0)
+
+            self.assertEqual(calls[0], (1, "", "adventures-in-middle-earth"))
+            self.assertEqual(calls[1][0], 2)
+            self.assertEqual(calls[1][1], first_markdown[-5000:])
+            self.assertEqual(calls[1][2], "adventures-in-middle-earth")
+
     def test_utf8_cache_and_markdown_preserve_special_characters(self):
         from homebrewery_converter.postprocess import assemble_batches, validate_homebrewery_format
 
@@ -66,9 +149,11 @@ class MarkdownOutputPathTests(unittest.TestCase):
             path.write_text(metadata + "{{monster\n**Armor Class** 12\n}}\n![Art](missing.png)", encoding="utf-8")
             result = validate_markdown_file(path)
             self.assertFalse(result["ok"])
-            self.assertEqual(len(result["fixes"]), 1)
+            self.assertEqual(len(result["fixes"]), 2)
             self.assertEqual(result["errors"], ["Missing local image asset: missing.png"])
-            self.assertTrue(path.read_text(encoding="utf-8").startswith(metadata))
+            updated = path.read_text(encoding="utf-8")
+            self.assertTrue(updated.startswith(metadata))
+            self.assertIn("![Art](missing.png) {blendmode:multiply}", updated)
             self.assertEqual(validate_markdown_file(path)["fixes"], [])
 
     def test_combined_restart_is_guarded_and_reports_homebrewery_failures(self):
@@ -159,21 +244,41 @@ class MarkdownOutputPathTests(unittest.TestCase):
                 document.save(pdf_path)
 
             def fake_translate(client, model, pages, *args, **kwargs):
-                return {"markdown": f"![Art]({pages[0].assets[0].path})", "glossary_terms": [], "usage": {}}
+                return {
+                    "markdown": f"![Art]({pages[0].assets[0].path})",
+                    "glossary_terms": [],
+                    "usage": {
+                        "prompt_tokens": 1200,
+                        "cached_input_tokens": 200,
+                        "output_tokens": 400,
+                        "model_used": "gemini-3.8-flash",
+                    },
+                }
 
             args = build_parser().parse_args([str(pdf_path), "--resume"])
+            events = []
             with patch.object(cli, "ROOT", root), patch.object(cli, "MARKDOWN_DIR", root / "markdown"), patch.object(cli, "translate_batch", side_effect=fake_translate) as translate:
-                self.assertEqual(process_pdf(pdf_path, args, None, "test", 1, 72), 0)
+                self.assertEqual(process_pdf(pdf_path, args, None, "test", 1, 72, progress_callback=events.append), 0)
                 output = root / "markdown/book.md"
-                self.assertIn("{width:240px,height:320px}", output.read_text())
+                self.assertIn("{width:240px,height:320px,blendmode:multiply}", output.read_text())
+                model_usage = next(event["model_usage"] for event in events if event.get("status") == "completed")
+                self.assertEqual(model_usage["gemini-3.8-flash"]["input_tokens"], 1200)
+                self.assertEqual(model_usage["gemini-3.8-flash"]["cached_input_tokens"], 200)
+                self.assertEqual(model_usage["gemini-3.8-flash"]["output_tokens"], 400)
+                self.assertAlmostEqual(model_usage["gemini-3.8-flash"]["estimated_cost_usd"], 0.002265)
                 cache = next((root / "markdown/.cache/book/batches").glob("*/batch-*.json"))
                 cached = json.loads(cache.read_text())
                 cached.pop("artwork_metadata")
                 cached["markdown"] = cached["markdown"].replace(",height:320px", "")
                 cache.write_text(json.dumps(cached))
-                self.assertEqual(process_pdf(pdf_path, args, None, "test", 1, 72), 0)
+                events.clear()
+                self.assertEqual(process_pdf(pdf_path, args, None, "test", 1, 72, progress_callback=events.append), 0)
                 self.assertEqual(translate.call_count, 1)
-                self.assertIn("{width:240px,height:320px}", output.read_text())
+                resumed_usage = next(event["model_usage"] for event in events if event.get("status") == "completed")
+                self.assertEqual(resumed_usage["gemini-3.8-flash"]["input_tokens"], 1200)
+                self.assertEqual(resumed_usage["gemini-3.8-flash"]["cached_input_tokens"], 200)
+                self.assertEqual(resumed_usage["gemini-3.8-flash"]["output_tokens"], 400)
+                self.assertIn("{width:240px,height:320px,blendmode:multiply}", output.read_text())
 
     def test_resume_reuses_only_matching_artwork_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -329,6 +434,53 @@ class InteractiveWizardAndTokenLimitTests(unittest.TestCase):
 
 
 class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
+    def test_retry_defaults_allow_long_primary_model_requests(self):
+        from homebrewery_converter.converter import ModelRetryPolicy
+
+        with patch.dict("os.environ", {}, clear=True):
+            policy = ModelRetryPolicy()
+        self.assertEqual(policy.request_timeout, 300)
+        self.assertEqual(policy.batch_retry_seconds, 900)
+        self.assertEqual(policy.cooldown, 60)
+
+    def test_primary_retries_before_fallback_and_returns_after_fallback_success(self):
+        from homebrewery_converter.converter import ModelRetryPolicy, translate_batch
+        from homebrewery_converter.extractor import PageContent
+
+        calls = []
+        waits = []
+        policy = ModelRetryPolicy(clock_fn=lambda: 0, cooldown_seconds=7)
+
+        def generate_content(*, model, **kwargs):
+            calls.append(model)
+            if model == "primary" and calls.count("primary") <= 2:
+                raise TimeoutError("Temporary timeout")
+            return SimpleNamespace(text=json.dumps({"markdown": "# Result", "glossary_terms": []}), usage_metadata=None)
+
+        client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+        page = PageContent(1, "", b"", ())
+        for _ in range(2):
+            translate_batch(client, "primary", [page], {}, "", fallback_models=["secondary"], retry_policy=policy, sleep_fn=waits.append)
+        self.assertEqual(calls, ["primary", "primary", "secondary", "primary"])
+        self.assertEqual(waits, [7, 7])
+
+    def test_primary_recovers_from_transient_failure_without_using_fallback(self):
+        from homebrewery_converter.converter import ModelRetryPolicy, translate_batch
+        from homebrewery_converter.extractor import PageContent
+
+        calls = []
+
+        def generate_content(*, model, **kwargs):
+            calls.append(model)
+            if len(calls) == 1:
+                raise TimeoutError("Temporary timeout")
+            return SimpleNamespace(text=json.dumps({"markdown": "# Result", "glossary_terms": []}), usage_metadata=None)
+
+        client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+        translate_batch(client, "primary", [PageContent(1, "", b"", ())], {}, "", fallback_models=["secondary"],
+                        retry_policy=ModelRetryPolicy(cooldown_seconds=0))
+        self.assertEqual(calls, ["primary", "primary"])
+
     def test_dashboard_force_and_start_stop_controls(self):
         from homebrewery_converter.webapp import DASHBOARD_HTML
 
@@ -361,7 +513,7 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
 
         client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
         translate_batch(client, "busy", [PageContent(1, "Text", b"png", ())], {}, "", fallback_models=["exhausted", "available"], retry_policy=policy)
-        self.assertEqual(calls, ["busy", "exhausted", "available"])
+        self.assertEqual(calls, ["busy", "busy", "exhausted", "available"])
         self.assertEqual(policy.blocked, {"exhausted": "quota"})
         self.assertEqual(policy.last_failures, {"busy": "overload", "exhausted": "quota"})
 
@@ -407,7 +559,7 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
         client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
         with self.assertRaises(RequestTimeoutError) as paused:
             translate_batch(client, "primary", [PageContent(1, "Text", b"png", ())], {}, "", fallback_models=["secondary"], retry_policy=policy, sleep_fn=waits.append)
-        self.assertEqual(calls, ["primary", "secondary", "primary", "secondary"])
+        self.assertEqual(calls, ["primary", "primary", "secondary", "secondary"])
         self.assertEqual(waits, [7, 7])
         self.assertEqual(paused.exception.status, "paused_timeout")
 
@@ -495,6 +647,64 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
             translate_batch(client, "primary", [PageContent(1, "Text", b"png", ())], {}, "", fallback_models=["secondary"])
         self.assertEqual(calls, ["primary"])
 
+    def test_web_dashboard_tracks_input_and_output_tokens(self):
+        from homebrewery_converter import webapp
+
+        manager = webapp.ConversionJobManager()
+        manager._on_progress({
+            "type": "progress",
+            "input_tokens": 1200,
+            "output_tokens": 400,
+        })
+
+        snapshot = manager.get_snapshot()
+        self.assertEqual(snapshot["input_tokens"], 1200)
+        self.assertEqual(snapshot["output_tokens"], 400)
+
+    def test_web_catalog_exposes_registered_prompt_styles(self):
+        from homebrewery_converter import webapp
+
+        handler = webapp.ConverterUIHandler.__new__(webapp.ConverterUIHandler)
+        handler.path = "/api/catalog"
+        handler._send_json = Mock()
+        with patch.object(webapp, "load_dotenv"), patch.object(webapp, "list_pdf_catalog", return_value=[]), patch.object(webapp, "list_markdown_outputs", return_value=[]):
+            handler.do_GET()
+
+        catalog = handler._send_json.call_args.args[0]
+        self.assertEqual(
+            {profile["id"] for profile in catalog["prompt_styles"]},
+            {"generic", "adventures-in-middle-earth"},
+        )
+
+    def test_web_worker_passes_prompt_style_and_rejects_unknown_style(self):
+        from homebrewery_converter import webapp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "profile.pdf"
+            with pymupdf.open() as document:
+                document.new_page()
+                document.save(pdf_path)
+            received = {}
+
+            def process(*args, **kwargs):
+                received["prompt_style"] = args[1].prompt_style
+                return 0
+
+            with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch.object(webapp, "load_dotenv"), patch.object(webapp, "process_pdf", side_effect=process), patch.object(webapp.genai, "Client", return_value=SimpleNamespace(close=lambda: None)):
+                manager = webapp.ConversionJobManager()
+                started, message = manager.start_job({
+                    "pdf": str(pdf_path),
+                    "prompt_style": "adventures-in-middle-earth",
+                })
+                self.assertTrue(started, message)
+                manager._thread.join(timeout=5)
+                self.assertEqual(received["prompt_style"], "adventures-in-middle-earth")
+                self.assertEqual(manager.get_snapshot()["prompt_style"], "adventures-in-middle-earth")
+
+                started, message = manager.start_job({"pdf": str(pdf_path), "prompt_style": "unknown-style"})
+                self.assertFalse(started)
+                self.assertIn("Unknown prompt style", message)
+
     def test_web_worker_retains_overload_pause_status(self):
         from homebrewery_converter import webapp
 
@@ -570,7 +780,7 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
             self.assertEqual(contents[2].inline_data.mime_type, "image/png")
             self.assertTrue(contents[2].inline_data.data.startswith(b"\x89PNG"))
 
-    def test_translate_batch_retries_with_feedback_when_tables_missing_or_untranslated(self):
+    def test_translate_batch_preserves_output_with_validation_issues_without_retry(self):
         from homebrewery_converter.converter import ModelRetryPolicy, translate_batch
         from homebrewery_converter.extractor import PageContent
 
@@ -580,24 +790,25 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
         )
         page = PageContent(1, source_text, b"png", ())
         prompts_seen = []
+        logs = []
+        bad_md = (
+            "## 2: Of Herbs and Stewed Rabbit\n"
+            "**1d12 (Plants)**\n1. Wild garlic\n"
+            "This section presents a series of lists of suggestions for the Loremaster, each corresponding to a Journey Event."
+        )
+        raw_response = json.dumps({"markdown": bad_md, "glossary_terms": []})
 
         def generate_content(*, contents, **kwargs):
+            self.assertEqual(kwargs["model"], "primary")
             prompts_seen.append(contents)
-            if len(prompts_seen) == 1:
-                # First response drops 1d12 (Animals) and leaves English text
-                bad_md = (
-                    "## 2: Of Herbs and Stewed Rabbit\n"
-                    "**1d12 (Plants)**\n1. Wild garlic\n"
-                    "This section presents a series of lists of suggestions for the Loremaster, each corresponding to a Journey Event."
-                )
-                return SimpleNamespace(text=json.dumps({"markdown": bad_md, "glossary_terms": []}), usage_metadata=None)
-            good_md = (
-                "## 2: Von Kräutern und geschmortem Kaninchen\n"
-                "**1d12 (Tiere)**\n1. Wildschwein\n\n"
-                "**1d12 (Pflanzen)**\n1. Bärlauch\n\n"
-                + ("Die Reisenden wandern auf der Straße gemeinsam mit dem Wissensmeister durch Mittelerde. " * 18)
+            return SimpleNamespace(
+                text=raw_response,
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=100,
+                    cached_content_token_count=25,
+                    candidates_token_count=50,
+                ),
             )
-            return SimpleNamespace(text=json.dumps({"markdown": good_md, "glossary_terms": []}), usage_metadata=None)
 
         client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
         result = translate_batch(
@@ -606,15 +817,23 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
             [page],
             {},
             "",
-            fallback_models=[],
+            fallback_models=["secondary"],
+            log_callback=logs.append,
             retry_policy=ModelRetryPolicy(cooldown_seconds=0),
             sleep_fn=lambda _: None,
+            prompt_profile_id="adventures-in-middle-earth",
         )
-        self.assertEqual(len(prompts_seen), 2)
-        self.assertIn("CRITICAL QUALITY CORRECTION REQUIRED", prompts_seen[1][-1])
-        self.assertIn("**1d12 (Tiere)**", result["markdown"])
+        self.assertEqual(len(prompts_seen), 1)
+        self.assertIn("Document-style guidance for Adventures in Middle-earth PDFs", prompts_seen[0][0])
+        self.assertEqual(result["markdown"], bad_md)
+        self.assertEqual(result["original_markdown"], bad_md)
+        self.assertEqual(result["raw_response"], raw_response)
+        self.assertTrue(any("1d12" in issue for issue in result["validation_issues"]))
+        self.assertEqual(result["usage"]["total_tokens"], 150)
+        self.assertEqual(result["usage"]["cached_input_tokens"], 25)
+        self.assertTrue(any("output preserved, no retry" in line for line in logs))
 
-    def test_resume_invalidates_cached_batch_with_untranslated_english_or_missing_tables(self):
+    def test_resume_preserves_cached_batch_with_validation_issues_and_writes_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pdf_path = root / "quality.pdf"
@@ -641,16 +860,58 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
                 self.assertEqual(process_pdf(pdf_path, args, None, "test-model", 1, 72), 0)
                 self.assertEqual(translate.call_count, 1)
 
-                # Corrupt cached batch with untranslated English and missing 1d12 table
                 cache_file = next((root / "markdown/.cache/quality/batches").glob("*/batch-*.json"))
                 cached = json.loads(cache_file.read_text(encoding="utf-8"))
                 cached["markdown"] = "## 2: Of Herbs and Stewed Rabbit\n**1d12 (Plants)**\n1. Wild garlic"
                 cache_file.write_text(json.dumps(cached), encoding="utf-8")
 
-                # Running with --resume must detect the defective cache and re-translate
                 self.assertEqual(process_pdf(pdf_path, args, None, "test-model", 1, 72), 0)
-                self.assertEqual(translate.call_count, 2)
-                self.assertIn("**1d12 (Tiere)**", (root / "markdown/quality.md").read_text(encoding="utf-8"))
+                self.assertEqual(translate.call_count, 1)
+                self.assertIn(cached["markdown"], (root / "markdown/quality.md").read_text(encoding="utf-8"))
+                report = json.loads((root / "markdown/quality.validation.json").read_text(encoding="utf-8"))
+                self.assertEqual(report["policy"], "advisory")
+                self.assertEqual(len(report["batches"]), 1)
+                self.assertEqual(report["batches"][0]["pages"], [1])
+                self.assertTrue(any("1d12" in issue for issue in report["batches"][0]["issues"]))
+
+    def test_conversion_saves_paid_output_and_format_issues_without_additional_requests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf_path = root / "paid.pdf"
+            with pymupdf.open() as document:
+                document.new_page().insert_text((72, 100), "1d12 (Animals) and 1d12 (Plants)")
+                document.save(pdf_path)
+            markdown = "{{note\nThis section contains untranslated text and a missing table.\n}}\n![Art](assets/missing.png)"
+            response = json.dumps({"markdown": markdown, "glossary_terms": []})
+            generate = Mock(return_value=SimpleNamespace(
+                text=response,
+                usage_metadata=SimpleNamespace(prompt_token_count=100, candidates_token_count=50),
+            ))
+            client = SimpleNamespace(models=SimpleNamespace(generate_content=generate))
+            args = build_parser().parse_args([str(pdf_path), "--resume", "--no-extract-images"])
+            with patch.object(cli, "ROOT", root), patch.object(cli, "MARKDOWN_DIR", root / "markdown"):
+                self.assertEqual(process_pdf(pdf_path, args, client, "primary", 1, 72), 0)
+                self.assertEqual(process_pdf(pdf_path, args, client, "primary", 1, 72), 0)
+            generate.assert_called_once()
+            output = root / "markdown/paid.md"
+            expected_output = markdown.replace(
+                "![Art](assets/missing.png)",
+                "![Art](assets/missing.png) {blendmode:multiply}",
+            ) + "\n"
+            self.assertEqual(output.read_text(encoding="utf-8"), expected_output)
+            cache_path = next((root / "markdown/.cache/paid/batches").glob("*/batch-*.json"))
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(cached["original_markdown"], markdown)
+            self.assertEqual(cached["raw_response"], response)
+            report = json.loads((root / "markdown/paid.validation.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(report["batches"]), 1)
+            batch = report["batches"][0]
+            self.assertEqual(batch["model"], "primary")
+            self.assertEqual(batch["usage"]["total_tokens"], 150)
+            self.assertEqual((root / "markdown" / batch["cache"]).resolve(), cache_path.resolve())
+            self.assertTrue(any("1d12" in issue for issue in batch["issues"]))
+            self.assertIn("Missing local image asset: assets/missing.png", batch["issues"])
+            self.assertIn("Missing local image asset: assets/missing.png", report["document_issues"])
 
     def test_503_overload_falls_back_to_secondary_model_and_succeeds(self):
         from homebrewery_converter.converter import translate_batch
@@ -688,7 +949,7 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
             sleep_fn=lambda _: None,
         )
         self.assertEqual(res["markdown"], "# Translated")
-        self.assertEqual(called_models, ["gemini-2.5-pro", "gemini-3.8-flash"])
+        self.assertEqual(called_models, ["gemini-2.5-pro"] * 5 + ["gemini-3.8-flash"])
         self.assertEqual(res["usage"]["model_used"], "gemini-3.8-flash")
 
     def test_404_deprecated_model_immediately_switches_to_gemini_3_8_flash(self):

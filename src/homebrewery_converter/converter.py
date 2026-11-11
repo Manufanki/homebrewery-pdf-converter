@@ -117,9 +117,9 @@ class ModelRetryPolicy:
                  cooldown_seconds: float | None = None,
                  batch_retry_seconds: float | None = None) -> None:
         self.clock = clock_fn
-        self.request_timeout = request_timeout_seconds if request_timeout_seconds is not None else float(os.getenv("GEMINI_REQUEST_TIMEOUT_SECONDS", "90"))
+        self.request_timeout = request_timeout_seconds if request_timeout_seconds is not None else float(os.getenv("GEMINI_REQUEST_TIMEOUT_SECONDS", "300"))
         self.cooldown = cooldown_seconds if cooldown_seconds is not None else float(os.getenv("GEMINI_MODEL_COOLDOWN_SECONDS", "60"))
-        self.batch_retry_seconds = batch_retry_seconds if batch_retry_seconds is not None else float(os.getenv("GEMINI_BATCH_RETRY_SECONDS", "300"))
+        self.batch_retry_seconds = batch_retry_seconds if batch_retry_seconds is not None else float(os.getenv("GEMINI_BATCH_RETRY_SECONDS", "900"))
         if self.request_timeout <= 0 or self.cooldown < 0 or self.batch_retry_seconds <= 0:
             raise ValueError("Retry timeouts must be positive and cooldown must be non-negative.")
         self.cooldowns: dict[str, float] = {}
@@ -210,6 +210,7 @@ def translate_batch(
     retry_policy: ModelRetryPolicy | None = None,
     event_callback: Callable[[dict], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    prompt_profile_id: str | None = None,
 ) -> dict[str, Any]:
     page_material = []
     for page in pages:
@@ -220,7 +221,11 @@ def translate_batch(
         )
 
     pages_text = "\n\n".join(page_material)
-    system_prompt = get_system_prompt(mode=mode, target_language=target_language)
+    system_prompt = get_system_prompt(
+        mode=mode,
+        target_language=target_language,
+        prompt_profile_id=prompt_profile_id,
+    )
 
     if mode == "convert":
         glossary_section = ""
@@ -267,15 +272,11 @@ def translate_batch(
 
     policy = retry_policy or ModelRetryPolicy()
     candidate_models = build_model_candidate_chain(model, fallback_models=fallback_models)
-    if policy.preferred_model in candidate_models:
-        candidate_models.remove(policy.preferred_model)
-        candidate_models.insert(0, policy.preferred_model)
     if max_attempts < 1:
         raise ValueError("Attempts per model must be positive.")
     attempts = dict.fromkeys(candidate_models, 0)
     deadline = policy.clock() + policy.batch_retry_seconds
     last_error: Exception | None = None
-    quality_feedback = ""
 
     while policy.clock() < deadline:
         if cancel_check and cancel_check():
@@ -283,16 +284,15 @@ def translate_batch(
         remaining = [candidate for candidate in candidate_models if attempts[candidate] < max_attempts and candidate not in policy.blocked]
         if not remaining:
             break
-        active_model = next((candidate for candidate in remaining if policy.cooldowns.get(candidate, 0) <= policy.clock()), None)
-        if active_model is None:
-            earliest = min(remaining, key=lambda candidate: policy.cooldowns.get(candidate, 0))
-            wait = max(0, policy.cooldowns[earliest] - policy.clock())
+        active_model = remaining[0]
+        if policy.cooldowns.get(active_model, 0) > policy.clock():
+            wait = max(0, policy.cooldowns[active_model] - policy.clock())
             if wait >= deadline - policy.clock():
                 break
             if log_callback:
-                log_callback(f"  All eligible models are cooling down; waiting {wait:.1f}s before retrying {earliest}.")
+                log_callback(f"  Waiting {wait:.1f}s before retrying {active_model}; lower-priority models remain on standby.")
             sleep_fn(wait)
-            policy.cooldowns[earliest] = policy.clock()
+            policy.cooldowns[active_model] = policy.clock()
             continue
         attempts[active_model] += 1
         timeout_seconds = min(policy.request_timeout, deadline - policy.clock())
@@ -301,11 +301,10 @@ def translate_batch(
         if event_callback:
             event_callback({"status": "translating", "model": active_model})
         started = time.perf_counter()
-        request_contents = [*contents, quality_feedback] if quality_feedback else contents
         try:
             response = client.models.generate_content(
                 model=active_model,
-                contents=request_contents,
+                contents=contents,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=OUTPUT_SCHEMA,
@@ -331,19 +330,17 @@ def translate_batch(
                 mode=mode,
                 target_language=target_language,
             )
-            if quality_issues:
-                issue_summary = " | ".join(quality_issues)
-                quality_feedback = (
-                    "CRITICAL QUALITY CORRECTION REQUIRED:\n"
-                    f"A previous draft failed automated completeness/translation verification: {issue_summary}\n"
-                    f"Ensure 100% of all text, headings, quotes, and roll tables (including every d6/d8/d10/d12/d20 table) "
-                    f"are included and translated into {target_language}."
-                )
-                raise BatchQualityError(issue_summary)
+            if quality_issues and log_callback:
+                log_callback(f"  [!] Validation warnings (output preserved, no retry): {' | '.join(quality_issues)}")
 
             usage_meta = getattr(response, "usage_metadata", None)
             usage_info = {
                 "prompt_tokens": int(getattr(usage_meta, "prompt_token_count", 0) or 0),
+                "cached_input_tokens": (
+                    int(getattr(usage_meta, "cached_content_token_count", 0) or 0)
+                    if usage_meta is not None
+                    else None
+                ),
                 "output_tokens": int(getattr(usage_meta, "candidates_token_count", 0) or 0),
                 "total_tokens": int(getattr(usage_meta, "total_token_count", 0) or 0),
                 "elapsed_seconds": round(elapsed, 2),
@@ -353,6 +350,9 @@ def translate_batch(
                 usage_info["total_tokens"] = usage_info["prompt_tokens"] + usage_info["output_tokens"]
 
             result["markdown"] = markdown
+            result["original_markdown"] = markdown
+            result["raw_response"] = response.text
+            result["validation_issues"] = quality_issues
             result["glossary_terms"] = terms
             result["usage"] = usage_info
             policy.preferred_model = active_model
@@ -360,19 +360,16 @@ def translate_batch(
         except Exception as error:
             last_error = error
             code, error_text = _extract_error_code_and_text(error)
-            is_quality = isinstance(error, BatchQualityError)
             is_quota = is_quota_or_token_limit_error(error)
             is_not_found = is_model_not_found_or_deprecated_error(error)
             is_timeout = isinstance(error, (TimeoutError, httpx.TimeoutException)) or code == 504
             is_overload = is_overload_or_unavailable_error(error) or isinstance(error, httpx.TransportError)
             lowered = error_text.lower()
             hard_quota = is_quota and any(marker in lowered for marker in ("per day", "per_day", "perday", "daily", "rpd", "tpd"))
-            if not (is_quality or is_quota or is_not_found or is_timeout or is_overload):
+            if not (is_quota or is_not_found or is_timeout or is_overload):
                 raise
             reason = (
-                "quality"
-                if is_quality
-                else "quota"
+                "quota"
                 if is_quota
                 else "unavailable"
                 if is_not_found
@@ -386,17 +383,13 @@ def translate_batch(
                 retry_after = float(headers.get("Retry-After", 0))
             except (ValueError, TypeError):
                 pass
-            if is_quality:
-                policy.last_failures[active_model] = reason
-            else:
-                policy.fail(active_model, reason, permanent=hard_quota or is_not_found, retry_after=retry_after)
-            candidate_models.remove(active_model)
-            candidate_models.append(active_model)
+            policy.fail(active_model, reason, permanent=hard_quota or is_not_found, retry_after=retry_after)
             if log_callback:
+                can_retry = active_model not in policy.blocked and attempts[active_model] < max_attempts
                 log_callback(
                     f"  [!] {active_model}: {reason} ({code or type(error).__name__}); "
-                    f"{'skipping for this session' if active_model in policy.blocked else 'retrying with feedback' if is_quality else 'cooling down'} "
-                    "and trying another eligible model."
+                    f"{'skipping for this session' if active_model in policy.blocked else 'cooling down'} "
+                    f"and {'retrying this model before any fallback' if can_retry else 'trying the next eligible fallback if time permits'}."
                 )
             if event_callback:
                 event_callback({"status": f"retrying_{reason}", "model": active_model, "message": error_text})

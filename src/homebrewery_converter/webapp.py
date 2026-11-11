@@ -32,6 +32,7 @@ from .cli import (
     extract_artwork_pdf,
 )
 from .converter import normalize_model_name, MODEL_OPTIONS, DEFAULT_MODEL
+from .prompts import DEFAULT_PROMPT_PROFILE, get_prompt_profile, list_prompt_profiles
 from .templates import build_frontmatter, list_templates, template_id as resolve_template_id
 from .postprocess import validate_homebrewery_format
 
@@ -139,12 +140,15 @@ class ConversionJobManager:
             "pdf_name": "",
             "mode": "translate",
             "template": "adventures-in-middleearth",
+            "prompt_style": DEFAULT_PROMPT_PROFILE,
             "model": os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
             "completed_batches": 0,
             "total_batches": 0,
             "percent": 0,
             "current_pages": "",
-            "total_tokens": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "model_usage": {},
             "output_file": "",
             "edit_url": "",
             "last_error": "",
@@ -156,7 +160,11 @@ class ConversionJobManager:
 
     def get_snapshot(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self._state, logs=list(self._state["logs"][-200:]))
+            return dict(
+                self._state,
+                logs=list(self._state["logs"][-200:]),
+                model_usage={name: dict(usage) for name, usage in self._state["model_usage"].items()},
+            )
 
     def request_cancel(self) -> bool:
         with self._lock:
@@ -190,8 +198,13 @@ class ConversionJobManager:
                 self._state["status"] = event.get("status", self._state["status"])
                 if "current_pages" in event:
                     self._state["current_pages"] = event["current_pages"]
-                if "total_tokens" in event:
-                    self._state["total_tokens"] = event["total_tokens"]
+                for key in ("input_tokens", "output_tokens"):
+                  if key in event:
+                    self._state[key] = event[key]
+                if "model_usage" in event:
+                    self._state["model_usage"] = {
+                        name: dict(usage) for name, usage in event["model_usage"].items()
+                    }
                 if "model" in event:
                   self._state["model"] = event["model"]
                 if "message" in event:
@@ -228,6 +241,10 @@ class ConversionJobManager:
 
             mode = str(payload.get("mode", "translate") or "translate")
             target_lang = str(payload.get("target_lang", "German") or "German")
+            try:
+              prompt_profile = get_prompt_profile(payload.get("prompt_style", DEFAULT_PROMPT_PROFILE))
+            except (TypeError, ValueError) as error:
+              return False, str(error)
             pages = str(payload.get("pages", "") or "").strip() or None
             batch_size = max(1, int(payload.get("batch_size", 3) or 3))
             dpi = max(72, min(300, int(payload.get("dpi", 140) or 140)))
@@ -247,12 +264,15 @@ class ConversionJobManager:
                     "pdf_name": pdf_path.name,
                     "mode": mode,
                     "template": template,
+                    "prompt_style": prompt_profile.id,
                     "model": model,
                     "completed_batches": 0,
                     "total_batches": 0,
                     "percent": 0,
                     "current_pages": pages or "all",
-                    "total_tokens": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "model_usage": {},
                     "output_file": "",
                     "edit_url": "",
                     "last_error": "",
@@ -269,6 +289,7 @@ class ConversionJobManager:
                 interactive=False,
                 mode=mode,
                 target_lang=target_lang,
+                prompt_style=prompt_profile.id,
                 pages=pages,
                 extract_images=extract_images,
                 use_softmask=use_softmask,
@@ -569,11 +590,43 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   }
   .metrics-grid {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 10px;
     margin-top: 12px;
     font-size: 0.84rem;
   }
+  .token-metric {
+    appearance: none;
+    width: 100%;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .token-metric:hover { border-color: var(--crimson); }
+  .token-metric:focus-visible { outline: 2px solid var(--crimson); outline-offset: 2px; }
+  .metric-cost { color: var(--ink-muted); font-size: 0.72rem; margin-top: 3px; }
+  .token-cost-dialog {
+    width: min(940px, calc(100vw - 24px));
+    max-height: min(82vh, 760px);
+    padding: 18px;
+    color: var(--ink);
+    background: var(--parchment);
+    border: 1px solid var(--gold);
+    border-radius: 4px;
+  }
+  .token-cost-dialog::backdrop { background: rgba(18, 14, 11, 0.62); }
+  .token-cost-dialog-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .token-cost-dialog-header h2 { margin: 0; font-size: 1.15rem; }
+  .token-cost-dialog .close-button { border: 1px solid var(--gold); border-radius: 3px; padding: 5px 10px; cursor: pointer; }
+  .token-cost-table-wrap { overflow-x: auto; margin: 14px 0; }
+  .token-cost-table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+  .token-cost-table th, .token-cost-table td { border-bottom: 1px solid var(--gold); padding: 7px 9px; text-align: right; }
+  .token-cost-table th:first-child, .token-cost-table td:first-child { text-align: left; }
+  .token-cost-table thead { color: var(--crimson); }
+  .token-cost-table tfoot { font-weight: bold; }
+  .token-cost-note { color: var(--ink-muted); font-size: 0.82rem; line-height: 1.45; }
+  .token-cost-note a { color: var(--crimson); }
   .metric-card {
     background: var(--parchment);
     border: 1px solid var(--gold);
@@ -709,7 +762,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <button type="button" onclick="setAllPages()">All Pages</button>
     </div>
 
-    <h2 style="margin-top:20px;">2. Translation &amp; Design Template</h2>
+    <h2 style="margin-top:20px;">2. Translation, Prompt Style &amp; Design Template</h2>
     <div class="form-row">
       <div class="form-group">
         <label for="modeSelect">Operation Mode</label>
@@ -722,6 +775,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <label for="targetLang">Target Language</label>
         <input type="text" id="targetLang" value="German" />
       </div>
+    </div>
+
+    <div class="form-group">
+      <label for="promptStyleSelect">Prompt Style</label>
+      <select id="promptStyleSelect">
+        <option value="generic" selected>Generic PDF</option>
+      </select>
+      <div class="hint">Controls PDF content and layout interpretation; separate from visual CSS.</div>
     </div>
 
     <div class="form-group">
@@ -797,16 +858,42 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <div class="k">Batches Done</div>
             <div class="v" id="metricBatches">0 / 0</div>
           </div>
-          <div class="metric-card">
-            <div class="k">Tokens Used</div>
-            <div class="v" id="metricTokens">0</div>
-          </div>
+          <button type="button" class="metric-card token-metric" id="inputTokenCard" aria-haspopup="dialog" aria-controls="tokenCostDialog" aria-label="Input token usage and estimated cost; open model breakdown">
+            <div class="k">Input Tokens</div>
+            <div class="v" id="metricInputTokens">0</div>
+            <div class="metric-cost" id="metricInputCost">Est. $0.000000 USD</div>
+          </button>
+          <button type="button" class="metric-card token-metric" id="outputTokenCard" aria-haspopup="dialog" aria-controls="tokenCostDialog" aria-label="Output token usage and estimated cost; open model breakdown">
+            <div class="k">Output Tokens</div>
+            <div class="v" id="metricOutputTokens">0</div>
+            <div class="metric-cost" id="metricOutputCost">Est. $0.000000 USD</div>
+          </button>
           <div class="metric-card">
             <div class="k">Preview in Homebrewery</div>
             <div class="v" id="metricLink">—</div>
           </div>
         </div>
       </div>
+
+      <dialog class="token-cost-dialog" id="tokenCostDialog" aria-labelledby="tokenCostTitle">
+        <div class="token-cost-dialog-header">
+          <h2 id="tokenCostTitle">Token and Cost Breakdown</h2>
+          <button type="button" class="close-button" id="closeTokenCostDialog">Close</button>
+        </div>
+        <div class="token-cost-table-wrap">
+          <table class="token-cost-table">
+            <thead>
+              <tr><th>Model</th><th>Input tokens</th><th>Cached input</th><th>Uncached input cost</th><th>Cached input cost</th><th>Output tokens</th><th>Output cost</th><th>Total cost</th></tr>
+            </thead>
+            <tbody id="tokenCostRows"></tbody>
+            <tfoot>
+              <tr><th>Total</th><td id="tokenCostInputTokens">0</td><td id="tokenCostCachedTokens">0</td><td id="tokenCostInputUsd">$0.000000</td><td id="tokenCostCachedUsd">$0.000000</td><td id="tokenCostOutputTokens">0</td><td id="tokenCostOutputUsd">$0.000000</td><td id="tokenCostTotalUsd">$0.000000</td></tr>
+            </tfoot>
+          </table>
+        </div>
+        <p class="token-cost-note">Estimates use Google's Standard paid-tier rates in USD, effective November 11, 2026. Cached input is billed at the model's cached-token rate. For older batches without cached-token metadata, the estimate assumes those input tokens were uncached and may overstate cost. This converter does not create explicit cache objects, so cache storage token-hours are not included. Free-tier eligibility, discounts, and account-specific billing can also change actual charges.</p>
+        <p class="token-cost-note"><a href="https://aistudio.google.com/docs/pricing" target="_blank" rel="noopener noreferrer">Google Gemini API pricing</a></p>
+      </dialog>
 
       <label>Live Pipeline &amp; 503 Auto-Fallback Log</label>
       <div class="log-console" id="logConsole">Waiting for conversion job...</div>
@@ -834,6 +921,97 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <script>
 let pdfCatalog = [];
 let modelsLoaded = false;
+let latestJobState = {};
+
+function formatUsd(value) {
+  return value === null || value === undefined || !Number.isFinite(Number(value))
+    ? 'Unpriced'
+    : `$${Number(value).toFixed(6)}`;
+}
+
+function costSummary(modelUsage, tokenKey, costKey) {
+  const entries = Object.values(modelUsage || {});
+  const knownCost = entries.reduce((sum, usage) => {
+    const cachedCost = tokenKey === 'input_tokens' && usage.cache_usage_known
+      ? Number(usage.cached_input_cost_usd) || 0
+      : 0;
+    return sum + (Number(usage[costKey]) || 0) + cachedCost;
+  }, 0);
+  const hasUnpricedUsage = entries.some(usage => !usage.pricing_available && (usage[tokenKey] || 0) > 0);
+  const hasUnknownCacheUsage = tokenKey === 'input_tokens'
+    && entries.some(usage => !usage.cache_usage_known && (usage.input_tokens || 0) > 0);
+  return `${hasUnknownCacheUsage ? 'Up to ' : 'Est. '}${formatUsd(knownCost)}${hasUnpricedUsage ? '+' : ''} USD`;
+}
+
+function openTokenCostDialog() {
+  const usageByModel = latestJobState.model_usage || {};
+  const entries = Object.entries(usageByModel).sort(([first], [second]) => first.localeCompare(second));
+  const rows = document.getElementById('tokenCostRows');
+  rows.replaceChildren();
+  let inputTokens = 0;
+  let cachedInputTokens = 0;
+  let outputTokens = 0;
+  let inputCost = 0;
+  let cachedInputCost = 0;
+  let outputCost = 0;
+  let hasUnpricedUsage = false;
+  let hasUnknownCacheUsage = false;
+
+  for (const [modelName, usage] of entries) {
+    const row = document.createElement('tr');
+    const values = [
+      modelName,
+      (usage.input_tokens || 0).toLocaleString(),
+      usage.cache_usage_known ? (usage.cached_input_tokens || 0).toLocaleString() : 'Not recorded',
+      usage.pricing_available ? formatUsd(usage.input_cost_usd) : 'Unpriced',
+      usage.pricing_available && usage.cache_usage_known ? formatUsd(usage.cached_input_cost_usd) : (usage.pricing_available ? 'Not recorded' : 'Unpriced'),
+      (usage.output_tokens || 0).toLocaleString(),
+      usage.pricing_available ? formatUsd(usage.output_cost_usd) : 'Unpriced',
+      usage.pricing_available ? formatUsd(usage.estimated_cost_usd) : 'Unpriced',
+    ];
+    for (const value of values) {
+      const cell = document.createElement('td');
+      cell.textContent = value;
+      row.appendChild(cell);
+    }
+    rows.appendChild(row);
+    inputTokens += usage.input_tokens || 0;
+    cachedInputTokens += usage.cached_input_tokens || 0;
+    outputTokens += usage.output_tokens || 0;
+    if (usage.pricing_available) {
+      inputCost += usage.input_cost_usd || 0;
+      cachedInputCost += usage.cached_input_cost_usd || 0;
+      outputCost += usage.output_cost_usd || 0;
+    } else if ((usage.input_tokens || 0) + (usage.output_tokens || 0) > 0) {
+      hasUnpricedUsage = true;
+    }
+    if (!usage.cache_usage_known && (usage.input_tokens || 0) > 0) hasUnknownCacheUsage = true;
+  }
+
+  if (!entries.length) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 8;
+    cell.textContent = 'No model token usage yet.';
+    row.appendChild(cell);
+    rows.appendChild(row);
+  }
+
+  document.getElementById('tokenCostInputTokens').textContent = inputTokens.toLocaleString();
+  document.getElementById('tokenCostCachedTokens').textContent = hasUnknownCacheUsage ? 'Not recorded' : cachedInputTokens.toLocaleString();
+  document.getElementById('tokenCostOutputTokens').textContent = outputTokens.toLocaleString();
+  document.getElementById('tokenCostInputUsd').textContent = `${formatUsd(inputCost)}${hasUnpricedUsage ? '+' : ''}`;
+  document.getElementById('tokenCostCachedUsd').textContent = hasUnknownCacheUsage ? 'Not recorded' : `${formatUsd(cachedInputCost)}${hasUnpricedUsage ? '+' : ''}`;
+  document.getElementById('tokenCostOutputUsd').textContent = `${formatUsd(outputCost)}${hasUnpricedUsage ? '+' : ''}`;
+  document.getElementById('tokenCostTotalUsd').textContent = `${formatUsd(inputCost + cachedInputCost + outputCost)}${hasUnknownCacheUsage ? '*' : ''}${hasUnpricedUsage ? '+' : ''}`;
+  document.getElementById('tokenCostDialog').showModal();
+}
+
+document.getElementById('inputTokenCard').addEventListener('click', openTokenCostDialog);
+document.getElementById('outputTokenCard').addEventListener('click', openTokenCostDialog);
+document.getElementById('closeTokenCostDialog').addEventListener('click', () => {
+  document.getElementById('tokenCostDialog').close();
+});
 
 async function fetchCatalog() {
   const res = await fetch('/api/catalog');
@@ -861,6 +1039,20 @@ async function fetchCatalog() {
     templateSelect.appendChild(option);
   }
   if ([...templateSelect.options].some(option => option.value === previousTemplate)) templateSelect.value = previousTemplate;
+  const promptStyleSelect = document.getElementById('promptStyleSelect');
+  const previousPromptStyle = promptStyleSelect.value;
+  promptStyleSelect.replaceChildren();
+  for (const profile of data.prompt_styles || []) {
+    const option = document.createElement('option');
+    option.value = profile.id;
+    option.textContent = profile.name;
+    promptStyleSelect.appendChild(option);
+  }
+  if ([...promptStyleSelect.options].some(option => option.value === previousPromptStyle)) {
+    promptStyleSelect.value = previousPromptStyle;
+  } else {
+    promptStyleSelect.value = 'generic';
+  }
   if (data.default_model) {
     const modelSel = document.getElementById('modelSelect');
     const previousModel = modelSel.value;
@@ -1014,6 +1206,7 @@ async function startConversion(jobType = 'conversion') {
     pages: `${sPage}-${Math.max(sPage, ePage)}`,
     mode: document.getElementById('modeSelect').value,
     target_lang: document.getElementById('targetLang').value,
+    prompt_style: document.getElementById('promptStyleSelect').value,
     template: document.getElementById('templateSelect').value,
     model: document.getElementById('modelSelect').value,
     batch_size: parseInt(document.getElementById('batchSize').value, 10) || 3,
@@ -1066,6 +1259,7 @@ async function pollStatus() {
   try {
     const res = await fetch('/api/status');
     const st = await res.json();
+    latestJobState = st;
     const wasRunning = lastRunning;
     lastRunning = st.running;
     lastStatus = st.status || 'idle';
@@ -1085,7 +1279,10 @@ async function pollStatus() {
     document.getElementById('progressLabel').textContent = `${pct}% (${st.completed_batches} / ${st.total_batches} ${st.job_type === 'artwork' ? 'pages' : 'batches'})`;
     document.getElementById('metricPages').textContent = st.current_pages || '—';
     document.getElementById('metricBatches').textContent = `${st.completed_batches} / ${st.total_batches}`;
-    document.getElementById('metricTokens').textContent = (st.total_tokens || 0).toLocaleString();
+    document.getElementById('metricInputTokens').textContent = (st.input_tokens || 0).toLocaleString();
+    document.getElementById('metricOutputTokens').textContent = (st.output_tokens || 0).toLocaleString();
+    document.getElementById('metricInputCost').textContent = costSummary(st.model_usage, 'input_tokens', 'input_cost_usd');
+    document.getElementById('metricOutputCost').textContent = costSummary(st.model_usage, 'output_tokens', 'output_cost_usd');
 
     if (st.edit_url) {
       document.getElementById('metricLink').innerHTML = `<a href="${st.edit_url}" target="_blank" rel="noopener" style="color:#A51E22;">Open Live Brew &rarr;</a>`;
@@ -1175,6 +1372,7 @@ class ConverterUIHandler(BaseHTTPRequestHandler):
                     {
                         "pdf_name": src_path.name,
                         "mode": state.get("mode", "translate"),
+                        "prompt_style": state.get("prompt_profile_id", DEFAULT_PROMPT_PROFILE),
                         "model": state.get("model", DEFAULT_MODEL),
                         "selected_pages": state.get("selected_pages", ""),
                         "completed_batches": state.get("completed_batches", 0),
@@ -1191,6 +1389,7 @@ class ConverterUIHandler(BaseHTTPRequestHandler):
                 {
                     "default_model": os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
                     "models": [{"id": model, "name": name} for model, name in MODEL_OPTIONS],
+                    "prompt_styles": list_prompt_profiles(),
                     "pdfs": list_pdf_catalog(),
                     "templates": [
                         {"id": k, "name": v["name"], "description": v["description"]}

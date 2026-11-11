@@ -1,3 +1,79 @@
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class PromptProfile:
+    id: str
+    name: str
+    version: int
+    continuity_context_chars: int
+    instructions: str = ""
+
+
+DEFAULT_PROMPT_PROFILE = "generic"
+PROMPT_PROFILES = {
+    "generic": PromptProfile(
+        id="generic",
+        name="Generic PDF",
+        version=1,
+        continuity_context_chars=2500,
+    ),
+    "adventures-in-middle-earth": PromptProfile(
+        id="adventures-in-middle-earth",
+        name="Adventures in Middle-earth",
+        version=1,
+        continuity_context_chars=5000,
+        instructions=r"""
+Document-style guidance for Adventures in Middle-earth PDFs:
+- Read callouts from both the page snapshot and extracted text. A framed parchment/sidebar block is a note, not part of the surrounding body paragraph.
+- For an ordinary single-column note, keep it at its visual reading-order position and use `{{note` with the source heading level and content, then close it with `}}`.
+- For a note visibly spanning the page width and flowing in two columns, use `{{note,wide` and `{{column-count:2` inside it. Keep related artwork inside that note, in the column and position indicated by the snapshot, using the supplied asset path and dimensions. Close both nested blocks.
+- A note can interrupt a sentence or passage that continues after the note, including across a printed page or conversion-batch boundary. Preserve the body text before the note, place the note where it appears, then continue the same body passage afterward. Do not move the note to the end of the page or section, absorb it into body prose, restart the passage, or duplicate text.
+- Page and batch boundaries are not semantic section boundaries. Use the previous-batch continuity text only to connect the current pages; do not repeat it in the output. Do not infer a continuation unless the text and page layout support it.
+- Apply these conventions only when the source layout shows a note or callout. Do not turn ordinary prose into a note merely because it discusses rules or setting details.
+
+Structural patterns (placeholders, not literal output):
+Single-column note:
+{{note
+##### Source heading
+[note content]
+}}
+
+Wide note with an image:
+{{note,wide
+{{column-count:2
+##### Source heading
+[note content]
+![Concise alt text](provided-asset-path) {width:...,height:...}
+}}
+}}
+
+Interrupted body passage:
+[body text before the visually framed note]
+{{note
+[note content]
+}}
+[continuation of the same body passage]
+""".strip(),
+    ),
+}
+
+
+def get_prompt_profile(profile_id: str | None = None) -> PromptProfile:
+    normalized_id = str(profile_id or DEFAULT_PROMPT_PROFILE).strip()
+    try:
+        return PROMPT_PROFILES[normalized_id]
+    except KeyError:
+        raise ValueError(f"Unknown prompt style: {normalized_id}") from None
+
+
+def list_prompt_profiles() -> list[dict[str, str | int]]:
+    return [
+        {"id": profile.id, "name": profile.name, "version": profile.version}
+        for profile in PROMPT_PROFILES.values()
+    ]
+
+
 TRANSLATE_SYSTEM_PROMPT = r"""You convert user-provided PDF page material into German Homebrewery V3 Markdown.
 
 Rights and fidelity:
@@ -55,14 +131,23 @@ Image identity and placement:
 """
 
 
-def get_system_prompt(mode: str = "translate", target_language: str = "German") -> str:
+def get_system_prompt(
+    mode: str = "translate",
+    target_language: str = "German",
+    prompt_profile_id: str | None = None,
+) -> str:
+    profile = get_prompt_profile(prompt_profile_id)
     if mode == "convert":
-        return CONVERT_ONLY_SYSTEM_PROMPT + IMAGE_FIDELITY_PROMPT
-    if target_language.strip().lower() not in {"german", "de", "deutsch"}:
-        return TRANSLATE_SYSTEM_PROMPT.replace("German", target_language.strip()).replace(
+        base_prompt = CONVERT_ONLY_SYSTEM_PROMPT + IMAGE_FIDELITY_PROMPT
+    elif target_language.strip().lower() not in {"german", "de", "deutsch"}:
+        base_prompt = TRANSLATE_SYSTEM_PROMPT.replace("German", target_language.strip()).replace(
             "### Aktionen", f"### Actions (translated to {target_language.strip()})"
         ) + IMAGE_FIDELITY_PROMPT
-    return TRANSLATE_SYSTEM_PROMPT + IMAGE_FIDELITY_PROMPT
+    else:
+        base_prompt = TRANSLATE_SYSTEM_PROMPT + IMAGE_FIDELITY_PROMPT
+    if not profile.instructions:
+        return base_prompt
+    return f"{base_prompt}\n\n{profile.instructions}"
 
 
 OUTPUT_SCHEMA = {

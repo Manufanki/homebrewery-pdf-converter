@@ -357,6 +357,8 @@ def validate_homebrewery_format(text: str, asset_root: Path | None = None, *, re
     fixes: list[str] = []
     errors: list[str] = []
     if repair:
+        text, blendmode_fixes = _repair_image_blendmode(text)
+        fixes.extend(blendmode_fixes)
         text, dimension_fixes = _repair_orphaned_image_dimensions(text)
         fixes.extend(dimension_fixes)
         text, note_fixes = _repair_long_notes(text)
@@ -406,7 +408,67 @@ def validate_homebrewery_format(text: str, asset_root: Path | None = None, *, re
         untranslated = find_untranslated_english_lines(result, ignore_ogl=True)
         for line_no, raw_line in untranslated[:10]:
             errors.append(f"Line {line_no}: untranslated English text: {raw_line[:80]}")
-    return FormatValidationResult(result, fixes, errors + validate_markdown(result, asset_root))
+    return FormatValidationResult(
+        result,
+        fixes,
+        errors + _validate_image_blendmode(result) + validate_markdown(result, asset_root),
+    )
+
+
+def _validate_image_blendmode(text: str) -> list[str]:
+    errors: list[str] = []
+    in_fence = False
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if _FENCE.match(line):
+            in_fence = not in_fence
+        elif not in_fence:
+            for image in _SIZED_IMAGE.finditer(line):
+                attributes = [part.strip() for part in _ATTRIBUTE_PART.findall(image.group(3) or "")]
+                blendmodes = [
+                    part.split(":", maxsplit=1)[1].strip().lower()
+                    for part in attributes
+                    if ":" in part and part.split(":", maxsplit=1)[0].strip().lower() == "blendmode"
+                ]
+                if blendmodes != ["multiply"]:
+                    errors.append(f"Line {line_number}: image must have blendmode:multiply.")
+    return errors
+
+
+def _repair_image_blendmode(text: str) -> tuple[str, list[str]]:
+    fixed_lines: list[str] = []
+    fixes: list[str] = []
+    in_fence = False
+    for line_number, line in enumerate(text.splitlines(keepends=True), start=1):
+        if _FENCE.match(line):
+            in_fence = not in_fence
+        elif not in_fence:
+            def replace(match: re.Match) -> str:
+                attributes = [part.strip() for part in _ATTRIBUTE_PART.findall(match.group(3) or "")]
+                blendmode_indices = [
+                    index for index, part in enumerate(attributes)
+                    if part.split(":", maxsplit=1)[0].strip().lower() == "blendmode"
+                ]
+                if (
+                    len(blendmode_indices) == 1
+                    and attributes[blendmode_indices[0]] == "blendmode:multiply"
+                ):
+                    return match.group(0)
+
+                if blendmode_indices:
+                    first_index = blendmode_indices[0]
+                    attributes[first_index] = "blendmode:multiply"
+                    attributes = [
+                        part for index, part in enumerate(attributes)
+                        if index == first_index or index not in blendmode_indices
+                    ]
+                else:
+                    attributes.append("blendmode:multiply")
+                fixes.append(f"Line {line_number}: set image blendmode to multiply.")
+                return match.group(1) + " {" + ",".join(attributes) + "}"
+
+            line = _SIZED_IMAGE.sub(replace, line)
+        fixed_lines.append(line)
+    return "".join(fixed_lines), fixes
 
 
 def assemble_batches(
