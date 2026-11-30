@@ -105,9 +105,37 @@ A page snapshot and extracted text are sent for each uncached batch. Checkpoints
 
 ## Review and publish
 
+### Local Kokoro Preview Reader
+
+Local Homebrewery (`start-homebrewery.bat`, file-storage mode) includes a small Kokoro reader at the bottom of the preview. Drag-select text in the **preview**, then press Play to read only that selection. Click a text position and press Play to read from there to the end. Without a selection or clicked position, Play reads the rendered preview from the beginning. Pause resumes within the current audio chunk; Stop ends playback; Next skips the current chunk. A new preview selection or document edit stops existing playback.
+
+The text currently being spoken is highlighted automatically in the preview, and the preview scrolls to keep its starting point visible. The highlight advances when the next chunk starts playing, remains during Pause, and clears on Stop. Preloaded chunks are not highlighted before playback. Your chosen reading area is retained separately, so highlighting does not change what the reader will read. Modern browsers highlight only spoken text, excluding skipped statblocks; older browsers use a regular selection fallback.
+
+**Skip statblocks** is enabled by default and excludes Homebrewery `monster` blocks and common `statblock` classes. Turn it off to include them. The reader uses rendered text rather than Markdown, excluding hidden content, page furniture, and layout directives such as `{{wide}}`. Text selection in the Markdown editor does not set the reader's starting point.
+
+Kokoro runs locally in a resident Python process, automatically using a CUDA-capable NVIDIA GPU when available and otherwise falling back to the CPU. It uses [AkinVox Kokoro Multispeaker](https://huggingface.co/AKinvox/kokoro-multispeaker): the original Kokoro base with trained English and German language adapters. The voice selector offers eight voices per language; **Thorsten (DE)** is the default. German voices use the German adapter and eSpeak-NG 1.51 German phonemization, not an English accent workaround. Choose an EN voice for English passages. The selected voice controls the language; text is not translated or sent to a speech API. Pronunciation of invented names and unusual compounds can still vary.
+
+On Windows, install Ubuntu in WSL first. The supported setup uses Ubuntu 22.04 on x86_64 with Python 3.10-3.12. From the workspace directory run:
+
+```powershell
+C:\Windows\System32\wsl.exe --distribution Ubuntu --exec python3 /mnt/c/Projects/homebrewery_naturalcrit/homebrewery/scripts/setup-kokoro.py
+```
+
+Adjust the `/mnt/c/...` path if the workspace is elsewhere. The **Install multilingual Kokoro (WSL)** VS Code task runs the same installer. Setup chooses CUDA 12.4 PyTorch when `nvidia-smi` detects a GPU, otherwise CPU PyTorch, and installs AkinVox 1.0.3, language assets, and eSpeak-NG 1.51 into `~/.local/share/homebrewery-kokoro` in Ubuntu. Native library packages and refreshed apt metadata stay in that user-owned directory; no administrator privileges or converter-environment changes are needed. WSL GPU access requires a compatible Windows NVIDIA driver. Restart Homebrewery after upgrading a CPU installation so the resident process loads the GPU build. `HB_KOKORO_WSL` selects a different WSL distribution; `HB_KOKORO_PYTHON` selects the Linux Python executable. On Linux, run the same installer with Python, then start Homebrewery normally.
+
+The first Play downloads pinned model/adapters/voice assets from Hugging Face and verifies their checksums. Subsequent requests reuse the resident model and on-disk cache. While a chunk plays, the reader generates and preloads up to **two following chunks** in the background. Only one synthesis request runs at a time, with at most 400 characters per request; the whole document is never queued for synthesis. Pause retains the bounded buffer; Stop, a new selection, voice changes, or document edits cancel pending fetches and discard buffered audio. Next reuses the upcoming buffered chunk rather than generating it again.
+
+Each request carries at most one neighboring word on either side as pronunciation context. These words are not narrated or included in the active-text highlight. Long quiet padding at the beginning and end of generated audio is trimmed conservatively, preserving speech and pauses inside each chunk and using short fades to avoid clicks.
+
+The **Speed** slider adjusts playback from **0.5x to 2x**, preserving voice pitch. Changes apply immediately to the current audio and to all buffered/future chunks without regenerating speech. The first chunk still needs model initialization and synthesis; transitions can still pause if playback outruns available hardware, especially with CPU fallback. The endpoint is enabled only in localhost file-storage mode. Load/generation has a three-minute timeout; a failure is shown in the reader status (hover for the full message).
+
 ### Shared Style Templates
 
-In local Homebrewery's automatic preview, a `{{wide,bottomArtwork` block containing an image reserves a full-width area at the bottom of its page. Use `![Artwork](assets/book/image.png) {width:100%,height:auto}` inside the block and close it with `}}`. Text flows through the columns above the artwork and continues onto subsequent pages without overlapping it. The image fills the printable content width, preserving the page margins and its aspect ratio. Artwork taller than the available printable page produces a layout error instead of silently covering text.
+The text editor's **Optimize page space** button works on the whole document, or only on complete blocks in the current selection. It adjusts notes, monster blocks and images, moves eligible blocks across at most one neighboring text paragraph when the preview indicates they fit, and enlarges explicitly sized images proportionally by at most 1.75 times. Eligible wide blocks are placed at the bottom. Add `fixed` to prevent movement and resizing, `fixedPos` to prevent movement, or `fixedScale` to prevent image resizing, for example `{{monster,frame,wide,fixedPos` or `![Art](assets/art.png) {fixedScale,width:240px,height:320px}`. Notes and monster blocks are kept together when they fit; blocks taller than a page require editing or resizing before they can be laid out without splitting.
+
+Each optimization stores its previous text in this browser. The **Undo space optimization** toolbar button restores it, even after reloading, provided the document has not been edited since the optimization. If pagination fails, the optimizer automatically undoes its changes when no subsequent edits have been made.
+
+Add `fluid` to a note, monster block, or image to let following text use earlier space when the block flows to a later column on the same page. For example, use `{{note,fluid`, `{{monster,frame,fluid`, or `![Artwork](assets/book/image.png) {fluid,width:300px,height:400px}`. This changes rendering, not the Markdown order; text continues normally across page boundaries. Explicit `wide`, `fixed`, and `fixedPos` placement takes precedence over `fluid`; `fixedScale` does not prevent fluid placement.
 
 CSS presets live in the workspace's `style templates/` folder. Both the converter and local Homebrewery use these files. Presets include `adventures-in-middleearth.css` and `phb.css`; `erebor` remains a converter alias.
 

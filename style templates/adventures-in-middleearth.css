@@ -83,7 +83,7 @@
 .page h3 {
   font-family: 'aaaor', serif;
   font-weight: 400;
-  font-size: 16pt;
+  font-size: 18pt;
   color: var(--Erebor_Text_Ink);
   border-bottom: 1.5px solid var(--Erebor_Gold_Border);
   padding-bottom: 0.04cm;
@@ -91,7 +91,7 @@
 }
 .page h4 {
   font-family: 'Alois Light', sans-serif;
-  font-size: 14pt;
+  font-size: 12pt;
   font-variant: normal;
   text-transform: none;
   color: var(--Erebor_Text_Ink);
@@ -195,6 +195,24 @@
 .page table thead th { color: var(--Erebor_Crimson); border-bottom: 1.5px solid var(--Erebor_Gold_Border); padding: 3px 4px; }
 .page table tbody tr:nth-child(odd) { background-color: rgba(214, 201, 174, 0.45); }
 .page table tbody td { padding: 2px 4px; }
+/* Wide tables sit over the full-page artwork: give them an opaque ground so the image does not show through. */
+.page .wide table {
+  position: relative;
+  z-index: 1;
+  background-color: var(--HB_Color_Background);
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.page .wide table thead th {
+  background-color: var(--HB_Color_Background);
+}
+/* Alternating rows, opaque. Set on the rows only: cells must stay transparent or they hide the row colour. */
+.page .wide table tbody tr:nth-child(odd) {
+  background-color: #E6DECB; /* opaque equivalent of rgba(214, 201, 174, 0.45) on the background */
+}
+.page .wide table tbody tr:nth-child(even) {
+  background-color: var(--HB_Color_Background);
+}
 .page .toc :is(h3, h4) {
   font-family: 'Alois Light', sans-serif;
   font-size: 10pt;
