@@ -18,7 +18,6 @@ from urllib.request import Request, urlopen
 
 import pymupdf as fitz
 from dotenv import load_dotenv
-from google import genai
 
 from .cli import (
     EXIT_CANCELLED,
@@ -31,7 +30,8 @@ from .cli import (
     atomic_write,
     extract_artwork_pdf,
 )
-from .converter import normalize_model_name, MODEL_OPTIONS, DEFAULT_MODEL
+from .converter import normalize_model_name
+from .providers import ProviderRouter, default_model_for_provider, default_provider_id, list_providers, missing_credentials_message, provider_id_for_model
 from .prompts import DEFAULT_PROMPT_PROFILE, get_prompt_profile, list_prompt_profiles
 from .templates import build_frontmatter, list_templates, template_id as resolve_template_id
 from .postprocess import validate_homebrewery_format
@@ -141,7 +141,7 @@ class ConversionJobManager:
             "mode": "translate",
             "template": "adventures-in-middleearth",
             "prompt_style": DEFAULT_PROMPT_PROFILE,
-            "model": os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
+            "model": default_model_for_provider(),
             "completed_batches": 0,
             "total_batches": 0,
             "percent": 0,
@@ -228,9 +228,6 @@ class ConversionJobManager:
             job_type = str(payload.get("job_type", "conversion"))
             if job_type not in {"conversion", "artwork"}:
               return False, "Invalid job type."
-            api_key = os.getenv("GEMINI_API_KEY")
-            if not api_key and job_type == "conversion":
-                return False, "GEMINI_API_KEY is not set in .env."
 
             pdf_name = str(payload.get("pdf", "")).strip()
             pdf_path = Path(pdf_name)
@@ -248,8 +245,12 @@ class ConversionJobManager:
             pages = str(payload.get("pages", "") or "").strip() or None
             batch_size = max(1, int(payload.get("batch_size", 3) or 3))
             dpi = max(72, min(300, int(payload.get("dpi", 140) or 140)))
-            raw_model = str(payload.get("model", os.getenv("GEMINI_MODEL", DEFAULT_MODEL))).strip()
+            raw_model = str(payload.get("model") or default_model_for_provider()).strip()
             model = normalize_model_name(raw_model)
+            if job_type == "conversion":
+                credentials_error = missing_credentials_message(model)
+                if credentials_error:
+                    return False, credentials_error
             template = str(payload.get("template", "adventures-in-middleearth") or "adventures-in-middleearth").strip()
             extract_images = bool(payload.get("extract_images", True))
             use_softmask = bool(payload.get("use_softmask", True))
@@ -307,7 +308,7 @@ class ConversionJobManager:
                     if job_type == "artwork":
                         code = extract_artwork_pdf(pdf_path, args, self._on_progress, self.is_cancel_requested)
                     else:
-                        client = genai.Client(api_key=api_key)
+                        client = ProviderRouter()
                         try:
                             code = process_pdf(
                                 pdf_path, args, client, model, batch_size, dpi,
@@ -796,18 +797,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <div class="form-row">
       <div class="form-group">
-        <label for="modelSelect">Primary Gemini Model</label>
+        <label for="providerSelect">AI Provider</label>
+        <select id="providerSelect" onchange="renderModelOptions()">
+          <option value="gemini">Google Gemini</option>
+        </select>
+        <div class="hint" id="providerHint">API key from .env</div>
+      </div>
+      <div class="form-group">
+        <label for="modelSelect">Primary Model</label>
         <select id="modelSelect">
           <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
         </select>
       </div>
+    </div>
+
+    <div class="form-row">
       <div class="form-group">
         <label for="batchSize">Pages per Batch</label>
         <input type="number" id="batchSize" min="1" max="10" value="3" />
       </div>
-    </div>
-
-    <div class="form-row">
       <div class="form-group">
         <label for="dpiInput">Snapshot DPI</label>
         <input type="number" id="dpiInput" min="72" max="300" value="140" />
@@ -891,11 +899,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             </tfoot>
           </table>
         </div>
-        <p class="token-cost-note">Estimates use Google's Standard paid-tier rates in USD, effective November 11, 2026. Cached input is billed at the model's cached-token rate. For older batches without cached-token metadata, the estimate assumes those input tokens were uncached and may overstate cost. This converter does not create explicit cache objects, so cache storage token-hours are not included. Free-tier eligibility, discounts, and account-specific billing can also change actual charges.</p>
-        <p class="token-cost-note"><a href="https://aistudio.google.com/docs/pricing" target="_blank" rel="noopener noreferrer">Google Gemini API pricing</a></p>
+        <p class="token-cost-note">Estimates use each provider's standard list prices in USD (Gemini: November 11, 2026; Claude: December 6, 2026). Cached input is billed at the model's cached-token rate. For older batches without cached-token metadata, the estimate assumes those input tokens were uncached and may overstate cost. Claude prompt-cache writes are counted at the normal input rate, although they are billed at 1.25x, so Claude estimates can be slightly low. Free-tier eligibility, discounts, and account-specific billing can also change actual charges.</p>
+        <p class="token-cost-note"><a href="https://aistudio.google.com/docs/pricing" target="_blank" rel="noopener noreferrer">Google Gemini API pricing</a> · <a href="https://platform.claude.com/docs/en/about-claude/pricing" target="_blank" rel="noopener noreferrer">Anthropic Claude API pricing</a></p>
       </dialog>
 
-      <label>Live Pipeline &amp; 503 Auto-Fallback Log</label>
+      <label>Live Pipeline &amp; Auto-Fallback Log</label>
       <div class="log-console" id="logConsole">Waiting for conversion job...</div>
       <div id="artworkResult" role="status"></div>
     </div>
@@ -921,6 +929,37 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <script>
 let pdfCatalog = [];
 let modelsLoaded = false;
+let providerCatalog = [];
+
+function providerForModel(model) {
+  if (!model) return null;
+  return String(model).toLowerCase().startsWith('claude-') ? 'claude' : 'gemini';
+}
+
+function renderModelOptions(preferredModel) {
+  const providerSel = document.getElementById('providerSelect');
+  const modelSel = document.getElementById('modelSelect');
+  const provider = providerCatalog.find(p => p.id === providerSel.value);
+  if (!provider) return;
+  const previousModel = preferredModel || modelSel.value;
+  modelSel.replaceChildren();
+  for (const model of provider.models || []) {
+    const option = document.createElement('option');
+    option.value = model.id;
+    option.textContent = model.name;
+    modelSel.appendChild(option);
+  }
+  if (provider.default_model && ![...modelSel.options].some(o => o.value === provider.default_model)) {
+    const customOpt = document.createElement('option');
+    customOpt.value = provider.default_model;
+    customOpt.textContent = `${provider.default_model} (.env default)`;
+    modelSel.prepend(customOpt);
+  }
+  const keep = [...modelSel.options].some(o => o.value === previousModel) && providerForModel(previousModel) === provider.id;
+  modelSel.value = keep ? previousModel : provider.default_model;
+  document.getElementById('providerHint').textContent =
+    provider.id === 'claude' ? 'Uses ANTHROPIC_API_KEY from .env or an `ant auth login` sign-in' : `Uses ${provider.api_key_env} from .env`;
+}
 let latestJobState = {};
 
 function formatUsd(value) {
@@ -1054,22 +1093,19 @@ async function fetchCatalog() {
     promptStyleSelect.value = 'generic';
   }
   if (data.default_model) {
-    const modelSel = document.getElementById('modelSelect');
-    const previousModel = modelSel.value;
-    modelSel.replaceChildren();
-    for (const model of data.models || []) {
+    providerCatalog = data.providers || [];
+    const providerSel = document.getElementById('providerSelect');
+    const previousProvider = providerSel.value;
+    providerSel.replaceChildren();
+    for (const provider of providerCatalog) {
       const option = document.createElement('option');
-      option.value = model.id;
-      option.textContent = model.name;
-      modelSel.appendChild(option);
+      option.value = provider.id;
+      option.textContent = provider.name;
+      providerSel.appendChild(option);
     }
-    if (![...modelSel.options].some(o => o.value === data.default_model)) {
-      const customOpt = document.createElement('option');
-      customOpt.value = data.default_model;
-      customOpt.textContent = `${data.default_model} (.env default)`;
-      modelSel.prepend(customOpt);
-    }
-    modelSel.value = modelsLoaded && [...modelSel.options].some(option => option.value === previousModel) ? previousModel : data.default_model;
+    const defaultProvider = providerForModel(data.default_model) || data.default_provider || 'gemini';
+    providerSel.value = modelsLoaded && [...providerSel.options].some(o => o.value === previousProvider) ? previousProvider : defaultProvider;
+    renderModelOptions(modelsLoaded ? null : data.default_model);
     modelsLoaded = true;
   }
   renderSavedSessions(data.saved_states || []);
@@ -1129,8 +1165,21 @@ function resumeSaved(s) {
     document.getElementById('endPage').value = parseInt(b, 10) || 5;
   }
   document.getElementById('modeSelect').value = s.mode || 'translate';
-  if (s.model && [...document.getElementById('modelSelect').options].some(option => option.value === s.model)) {
-    document.getElementById('modelSelect').value = s.model;
+  if (s.model) {
+    const savedProvider = providerForModel(s.model);
+    const providerSel = document.getElementById('providerSelect');
+    if ([...providerSel.options].some(option => option.value === savedProvider)) {
+      providerSel.value = savedProvider;
+      renderModelOptions(s.model);
+    }
+    const modelSel = document.getElementById('modelSelect');
+    if (![...modelSel.options].some(option => option.value === s.model)) {
+      const savedOpt = document.createElement('option');
+      savedOpt.value = s.model;
+      savedOpt.textContent = `${s.model} (saved session)`;
+      modelSel.prepend(savedOpt);
+    }
+    modelSel.value = s.model;
   }
   document.getElementById('extractImages').checked = s.extract_images !== false;
   document.getElementById('useSoftmask').checked = s.use_softmask !== false;
@@ -1373,7 +1422,7 @@ class ConverterUIHandler(BaseHTTPRequestHandler):
                         "pdf_name": src_path.name,
                         "mode": state.get("mode", "translate"),
                         "prompt_style": state.get("prompt_profile_id", DEFAULT_PROMPT_PROFILE),
-                        "model": state.get("model", DEFAULT_MODEL),
+                        "model": state.get("model", default_model_for_provider()),
                         "selected_pages": state.get("selected_pages", ""),
                         "completed_batches": state.get("completed_batches", 0),
                         "total_batches": state.get("total_batches", 0),
@@ -1387,8 +1436,14 @@ class ConverterUIHandler(BaseHTTPRequestHandler):
                 )
             self._send_json(
                 {
-                    "default_model": os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
-                    "models": [{"id": model, "name": name} for model, name in MODEL_OPTIONS],
+                    "default_provider": default_provider_id(),
+                    "default_model": default_model_for_provider(),
+                    "providers": list_providers(),
+                    "models": [
+                        {**model, "provider": provider["id"]}
+                        for provider in list_providers()
+                        for model in provider["models"]
+                    ],
                     "prompt_styles": list_prompt_profiles(),
                     "pdfs": list_pdf_catalog(),
                     "templates": [

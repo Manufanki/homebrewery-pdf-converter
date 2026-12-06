@@ -690,7 +690,7 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
                 received["prompt_style"] = args[1].prompt_style
                 return 0
 
-            with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch.object(webapp, "load_dotenv"), patch.object(webapp, "process_pdf", side_effect=process), patch.object(webapp.genai, "Client", return_value=SimpleNamespace(close=lambda: None)):
+            with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch.object(webapp, "load_dotenv"), patch.object(webapp, "process_pdf", side_effect=process), patch.object(webapp, "ProviderRouter", return_value=SimpleNamespace(close=lambda: None)):
                 manager = webapp.ConversionJobManager()
                 started, message = manager.start_job({
                     "pdf": str(pdf_path),
@@ -718,7 +718,7 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
                 progress_callback({"type": "progress", "status": "paused_overload", "message": "All models overloaded"})
                 return EXIT_TOKEN_LIMIT_PAUSED
 
-            with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch.object(webapp, "load_dotenv"), patch.object(webapp, "process_pdf", side_effect=pause_process), patch.object(webapp.genai, "Client", return_value=SimpleNamespace(close=lambda: None)):
+            with patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), patch.object(webapp, "load_dotenv"), patch.object(webapp, "process_pdf", side_effect=pause_process), patch.object(webapp, "ProviderRouter", return_value=SimpleNamespace(close=lambda: None)):
                 manager = webapp.ConversionJobManager()
                 started, message = manager.start_job({"pdf": str(pdf_path)})
                 self.assertTrue(started, message)
@@ -745,7 +745,7 @@ class ConverterOverloadFallbackAndWebAppTests(unittest.TestCase):
             with pymupdf.open() as document:
                 document.new_page()
                 document.save(pdf_path)
-            with patch.dict("os.environ", {"GEMINI_API_KEY": ""}), patch.object(webapp, "load_dotenv"), patch.object(webapp, "extract_artwork_pdf", return_value=0) as extract, patch.object(webapp.genai, "Client") as client:
+            with patch.dict("os.environ", {"GEMINI_API_KEY": ""}), patch.object(webapp, "load_dotenv"), patch.object(webapp, "extract_artwork_pdf", return_value=0) as extract, patch.object(webapp, "ProviderRouter") as client:
                 manager = webapp.ConversionJobManager()
                 started, message = manager.start_job({"pdf": str(pdf_path), "job_type": "artwork", "use_softmask": False})
                 self.assertTrue(started, message)

@@ -2,3 +2,4 @@ PyMuPDF>=1.24
 google-genai>=2.33
 httpx>=0.28,<1
 python-dotenv>=1.0
+anthropic>=2.17

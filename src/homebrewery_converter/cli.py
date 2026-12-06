@@ -15,9 +15,9 @@ from typing import Callable
 
 import pymupdf as fitz
 from dotenv import load_dotenv
-from google import genai
 
-from .converter import ConversionPausedError, ModelRetryPolicy, DEFAULT_MODEL, normalize_model_name, translate_batch
+from .converter import ConversionPausedError, ModelRetryPolicy, normalize_model_name, translate_batch
+from .providers import PROVIDER_CLASSES, ProviderRouter, default_model_for_provider, missing_credentials_message, normalize_provider_id, provider_id_for_model
 from .extractor import PageContent, ExtractedAsset, extract_page, _extract_ordered_page_text
 from .postprocess import assemble_batches, validate_homebrewery_format, apply_image_dimensions, verify_batch_translation_completeness
 from .pricing import add_model_usage
@@ -155,7 +155,7 @@ def _save_run_state(
 def process_pdf(
     pdf_path: Path,
     args: argparse.Namespace,
-    client: genai.Client,
+    client: ProviderRouter | None,
     model: str,
     batch_size: int,
     dpi: int,
@@ -227,7 +227,8 @@ def process_pdf(
             emit_log(f"Design Template : {template}")
         emit_log(f"Extract Images  : {'Yes' if extract_images else 'No'}")
         emit_log(f"Soft Masks      : {'Enabled' if use_softmask else 'Disabled'}")
-        emit_log(f"Gemini Model    : {model} | Batch Size: {batch_size} | Render DPI: {dpi}")
+        provider_name = PROVIDER_CLASSES[provider_id_for_model(model)].display_name
+        emit_log(f"AI Model        : {model} ({provider_name}) | Batch Size: {batch_size} | Render DPI: {dpi}")
         if token_budget > 0:
             emit_log(f"Token Budget    : {token_budget:,} tokens")
         emit_log(f"Output File     : {output_path.relative_to(ROOT)}")
@@ -998,7 +999,7 @@ def run_interactive_wizard(
             args.resume = True
 
     # 5. Batch size & optional token budget
-    raw_batch = input_fn(f"\nPages per Gemini API batch [{args.batch_size}]: ").strip()
+    raw_batch = input_fn(f"\nPages per AI request batch [{args.batch_size}]: ").strip()
     if raw_batch.isdigit() and int(raw_batch) >= 1:
         args.batch_size = int(raw_batch)
 
@@ -1048,7 +1049,17 @@ def build_parser() -> argparse.ArgumentParser:
     mask_group.add_argument("--no-softmask-transparency", dest="use_softmask", action="store_false")
     parser.set_defaults(use_softmask=True)
     parser.add_argument("--batch-size", type=int, default=int(os.getenv("BATCH_SIZE", "3")))
-    parser.add_argument("--model", default=os.getenv("GEMINI_MODEL", DEFAULT_MODEL))
+    parser.add_argument(
+        "--provider",
+        choices=tuple(PROVIDER_CLASSES) + ("google", "anthropic"),
+        default=None,
+        help="AI provider whose default model to use when --model is not given (default: LLM_PROVIDER or gemini)",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Model ID, e.g. gemini-3.5-flash-lite or claude-opus-5-5; the provider follows from the model name",
+    )
     parser.add_argument(
         "--prompt-style",
         choices=tuple(PROMPT_PROFILES),
@@ -1116,14 +1127,19 @@ def main(argv: list[str] | None = None, input_fn: Callable[[str], str] = input) 
     if args.mode is None:
         args.mode = "translate"
 
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        parser.error("Set GEMINI_API_KEY in .env before converting; page content is sent to Google Gemini.")
+    if args.model:
+        model = normalize_model_name(args.model)
+    else:
+        model = default_model_for_provider(normalize_provider_id(args.provider) if args.provider else None)
+    if args.provider and provider_id_for_model(model) != normalize_provider_id(args.provider):
+        parser.error(f"--model {model} does not belong to provider {args.provider}.")
+    credentials_error = missing_credentials_message(model)
+    if credentials_error:
+        parser.error(credentials_error)
 
-    model = normalize_model_name(args.model)
     batch_size = args.batch_size
     dpi = args.dpi
-    client = genai.Client(api_key=api_key)
+    client = ProviderRouter()
     retry_policy = ModelRetryPolicy()
     result = 0
     for pdf_path in pdf_paths:
@@ -1135,4 +1151,5 @@ def main(argv: list[str] | None = None, input_fn: Callable[[str], str] = input) 
         except Exception as error:
             console_log(f"Conversion failed for {pdf_path}: {error}", level="ERROR", stream=sys.stderr)
             result = 1
+    client.close()
     return result

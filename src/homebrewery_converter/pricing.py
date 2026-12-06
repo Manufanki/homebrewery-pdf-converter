@@ -4,6 +4,11 @@ from typing import Any
 
 PRICING_SOURCE_URL = "https://aistudio.google.com/docs/pricing"
 PRICING_AS_OF = "2026-11-11"
+CLAUDE_PRICING_SOURCE_URL = "https://platform.claude.com/docs/en/about-claude/pricing"
+CLAUDE_PRICING_AS_OF = "2026-12-06"
+
+# (input, cached input / cache hit, output) in USD per million tokens.
+# Claude prompt-cache writes (1.25x input) are counted at the input rate.
 
 _STANDARD_PRICES_PER_MILLION_USD = {
     "gemini-3.5-flash-lite": (0.30, 0.03, 2.50),
@@ -12,9 +17,12 @@ _STANDARD_PRICES_PER_MILLION_USD = {
     "gemini-3-flash-preview": (0.50, 0.05, 3.00),
     "gemini-2.5-flash-lite": (0.10, 0.01, 0.40),
     "gemini-3.8-flash": (0.75, 0.075, 3.75),
+    "claude-opus-5-5": (4.00, 0.20, 20.00),
+    "claude-sonnet-5-5": (2.00, 0.10, 10.00),
 }
 _PROMPT_TIER_PRICES_PER_MILLION_USD = {
     "gemini-2.5-pro": (200_000, (1.25, 0.125, 10.00), (2.50, 0.25, 15.00)),
+    "claude-haiku-5-5": (100_000, (0.10, 0.01, 0.50), (0.50, 0.05, 2.50)),
 }
 
 
