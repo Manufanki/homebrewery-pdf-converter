@@ -414,6 +414,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .header-links a:hover {
     background: var(--crimson-dark);
   }
+  .header-links { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .header-links button {
+    background: transparent;
+    color: #E8DFCA;
+    padding: 9px 14px;
+    border-radius: 4px;
+    border: 1px solid var(--gold);
+    font-family: inherit;
+    font-weight: bold;
+    font-size: 0.9rem;
+    cursor: pointer;
+  }
+  .header-links button:hover { background: rgba(255, 255, 255, 0.08); }
+  .header-links button:disabled { opacity: 0.6; cursor: wait; }
+  .hint.warn { color: var(--crimson); font-weight: bold; }
+  .form-notice { display: none; margin-top: 12px; padding: 10px 12px; border-radius: 3px; font-size: 0.88rem; line-height: 1.4; white-space: pre-wrap; }
+  .form-notice.error { display: block; background: #F6DEDA; border: 1px solid var(--crimson); color: #5A1410; }
+  .form-notice.info { display: block; background: #EFE4C8; border: 1px solid var(--amber); color: var(--ink); }
+  details.advanced { margin: 4px 0 10px; }
+  details.advanced summary { cursor: pointer; font-weight: bold; font-size: 0.86rem; color: var(--ink-muted); margin-bottom: 10px; }
+  select:disabled, input:disabled { opacity: 0.55; }
+  .empty-state { font-size: 0.85rem; color: var(--crimson); font-weight: bold; }
   .container {
     max-width: 1320px;
     margin: 24px auto;
@@ -742,7 +764,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div id="savedSessionsBox"></div>
 
     <div class="form-group">
-      <label for="pdfSelect">Source PDF Book</label>
+      <label for="pdfSelect" style="display:flex;justify-content:space-between;align-items:center;">Source PDF Book
+        <button type="button" class="action-btn" onclick="reloadCatalog()" title="Re-read the pdf/ folder, .env keys and templates" style="text-transform:none;">Reload</button>
+      </label>
       <select id="pdfSelect"></select>
       <div class="hint" id="pdfMetaHint">Select a PDF from the workspace pdf/ folder.</div>
     </div>
@@ -763,24 +787,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <button type="button" onclick="setAllPages()">All Pages</button>
     </div>
 
-    <h2 style="margin-top:20px;">2. Translation, Prompt Style &amp; Design Template</h2>
+    <h2 style="margin-top:20px;">2. Output</h2>
     <div class="form-row">
       <div class="form-group">
         <label for="modeSelect">Operation Mode</label>
-        <select id="modeSelect">
-          <option value="translate">Translate &amp; Convert (EN → DE)</option>
-          <option value="convert">Convert Only (Keep Original Language)</option>
+        <select id="modeSelect" onchange="updateModeControls(); saveFormSettings();">
+          <option value="translate">Translate &amp; convert</option>
+          <option value="convert">Convert only (keep language)</option>
         </select>
       </div>
       <div class="form-group">
         <label for="targetLang">Target Language</label>
-        <input type="text" id="targetLang" value="German" />
+        <input type="text" id="targetLang" value="German" onchange="saveFormSettings()" />
       </div>
     </div>
 
     <div class="form-group">
       <label for="promptStyleSelect">Prompt Style</label>
-      <select id="promptStyleSelect">
+      <select id="promptStyleSelect" onchange="saveFormSettings()">
         <option value="generic" selected>Generic PDF</option>
       </select>
       <div class="hint">Controls PDF content and layout interpretation; separate from visual CSS.</div>
@@ -788,60 +812,67 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <div class="form-group">
       <label for="templateSelect">Visual Design Template</label>
-      <select id="templateSelect">
+      <select id="templateSelect" onchange="saveFormSettings()">
         <option value="adventures-in-middleearth">Adventures in Middleearth</option>
         <option value="phb">Standard D&amp;D 5e PHB</option>
       </select>
       <div class="hint">Shared CSS template</div>
     </div>
 
+    <h2 style="margin-top:20px;">3. AI Model</h2>
     <div class="form-row">
       <div class="form-group">
         <label for="providerSelect">AI Provider</label>
-        <select id="providerSelect" onchange="renderModelOptions()">
+        <select id="providerSelect" onchange="renderModelOptions(); saveFormSettings();">
           <option value="gemini">Google Gemini</option>
         </select>
-        <div class="hint" id="providerHint">API key from .env</div>
       </div>
       <div class="form-group">
         <label for="modelSelect">Primary Model</label>
-        <select id="modelSelect">
+        <select id="modelSelect" onchange="saveFormSettings()">
           <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
         </select>
       </div>
     </div>
+    <div class="hint" id="providerHint" style="margin:-8px 0 12px;">API key from .env</div>
 
-    <div class="form-row">
-      <div class="form-group">
-        <label for="batchSize">Pages per Batch</label>
-        <input type="number" id="batchSize" min="1" max="10" value="3" />
+    <details class="advanced">
+      <summary>Advanced: batch size &amp; snapshot resolution</summary>
+      <div class="form-row">
+        <div class="form-group">
+          <label for="batchSize">Pages per Batch</label>
+          <input type="number" id="batchSize" min="1" max="10" value="3" onchange="saveFormSettings()" />
+          <div class="hint">Fewer pages per request: smaller, safer answers.</div>
+        </div>
+        <div class="form-group">
+          <label for="dpiInput">Snapshot DPI</label>
+          <input type="number" id="dpiInput" min="72" max="300" value="140" onchange="saveFormSettings()" />
+          <div class="hint">Higher DPI: sharper page images, more input tokens.</div>
+        </div>
       </div>
-      <div class="form-group">
-        <label for="dpiInput">Snapshot DPI</label>
-        <input type="number" id="dpiInput" min="72" max="300" value="140" />
-      </div>
-    </div>
+    </details>
 
-    <h2 style="margin-top:20px;">3. Artwork</h2>
+    <h2 style="margin-top:20px;">4. Artwork</h2>
     <div class="checkbox-row">
-      <input type="checkbox" id="extractImages" checked />
+      <input type="checkbox" id="extractImages" checked onchange="saveFormSettings()" />
       <label for="extractImages" style="margin:0;text-transform:none;">Include artwork in conversion</label>
     </div>
     <div class="checkbox-row">
-      <input type="checkbox" id="useSoftmask" checked />
+      <input type="checkbox" id="useSoftmask" checked onchange="saveFormSettings()" />
       <label for="useSoftmask" style="margin:0;text-transform:none;">Soft-mask transparency</label>
     </div>
     <div class="btn-row">
       <button class="btn-secondary" id="extractArtworkBtn" onclick="startConversion('artwork')">Extract Artworks</button>
     </div>
 
-    <div class="btn-row">
-      <button class="btn-primary" id="startBtn" onclick="toggleConversion()">Start Conversion</button>
-      <div class="checkbox-row" style="margin:0;">
-        <input type="checkbox" id="forceConversion" />
-        <label for="forceConversion" style="margin:0;text-transform:none;" title="Ignore cached batches and regenerate selected pages; additional API usage may apply.">Force</label>
-      </div>
+    <div class="checkbox-row" style="margin-top:14px;">
+      <input type="checkbox" id="forceConversion" />
+      <label for="forceConversion" style="margin:0;text-transform:none;" title="Ignore cached batches and regenerate selected pages; additional API usage may apply.">Regenerate already converted pages (costs API usage again)</label>
     </div>
+    <div class="btn-row">
+      <button class="btn-primary" id="startBtn" onclick="toggleConversion()" style="flex:1;">Start Conversion</button>
+    </div>
+    <div class="form-notice" id="formNotice" role="alert"></div>
   </div>
 
   <!-- Right Column: Live Progress Bar, Telemetry & Generated Brews -->
@@ -930,6 +961,52 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 let pdfCatalog = [];
 let modelsLoaded = false;
 let providerCatalog = [];
+const SETTINGS_KEY = 'converterStudio.formSettings.v1';
+const SETTING_FIELDS = {
+  pdfSelect: 'value', modeSelect: 'value', targetLang: 'value', promptStyleSelect: 'value',
+  templateSelect: 'value', providerSelect: 'value', modelSelect: 'value', batchSize: 'value',
+  dpiInput: 'value', extractImages: 'checked', useSoftmask: 'checked',
+};
+
+function notify(message, kind = 'error') {
+  const box = document.getElementById('formNotice');
+  box.textContent = message || '';
+  box.className = message ? `form-notice ${kind}` : 'form-notice';
+}
+
+function loadFormSettings() {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    return JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') || {};
+  } catch (error) { return {}; }
+}
+
+function saveFormSettings() {
+  try {
+    if (typeof localStorage === 'undefined' || !modelsLoaded) return;
+    const settings = {};
+    for (const [id, prop] of Object.entries(SETTING_FIELDS)) settings[id] = document.getElementById(id)[prop];
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch (error) { /* storage unavailable: settings are simply not remembered */ }
+}
+
+function applySetting(settings, id) {
+  if (!(id in settings)) return;
+  const el = document.getElementById(id);
+  const prop = SETTING_FIELDS[id];
+  if (prop === 'checked') { el.checked = Boolean(settings[id]); return; }
+  if (el.options && ![...el.options].some(o => o.value === settings[id])) return;
+  el.value = settings[id];
+}
+
+function updateModeControls() {
+  const convertOnly = document.getElementById('modeSelect').value === 'convert';
+  document.getElementById('targetLang').disabled = convertOnly;
+}
+
+function selectedProvider() {
+  return providerCatalog.find(p => p.id === document.getElementById('providerSelect').value);
+}
 
 function providerForModel(model) {
   if (!model) return null;
@@ -957,8 +1034,16 @@ function renderModelOptions(preferredModel) {
   }
   const keep = [...modelSel.options].some(o => o.value === previousModel) && providerForModel(previousModel) === provider.id;
   modelSel.value = keep ? previousModel : provider.default_model;
-  document.getElementById('providerHint').textContent =
-    provider.id === 'claude' ? 'Uses ANTHROPIC_API_KEY from .env or an `ant auth login` sign-in' : `Uses ${provider.api_key_env} from .env`;
+  const hint = document.getElementById('providerHint');
+  if (provider.ready === false) {
+    hint.textContent = `Not set up yet: ${provider.setup_hint} Then press Reload.`;
+    hint.className = 'hint warn';
+  } else {
+    hint.textContent = provider.id === 'claude'
+      ? 'Ready. Uses ANTHROPIC_API_KEY from .env or your `ant auth login` sign-in.'
+      : `Ready. Uses ${provider.api_key_env} from .env.`;
+    hint.className = 'hint';
+  }
 }
 let latestJobState = {};
 
@@ -1052,6 +1137,15 @@ document.getElementById('closeTokenCostDialog').addEventListener('click', () => 
   document.getElementById('tokenCostDialog').close();
 });
 
+async function reloadCatalog() {
+  try {
+    await fetchCatalog();
+    const provider = selectedProvider();
+    if (provider) renderModelOptions();
+    notify('');
+  } catch (error) { notify(`Could not reload: ${error.message}`); }
+}
+
 async function fetchCatalog() {
   const res = await fetch('/api/catalog');
   const data = await res.json();
@@ -1066,6 +1160,11 @@ async function fetchCatalog() {
       opt.selected = true;
     }
     sel.appendChild(opt);
+  }
+  if (!pdfCatalog.length) {
+    const hint = document.getElementById('pdfMetaHint');
+    hint.textContent = 'No PDFs found. Copy your PDFs into the pdf/ folder next to convert.py, then press Reload.';
+    hint.className = 'hint warn';
   }
   updatePdfBounds();
   const templateSelect = document.getElementById('templateSelect');
@@ -1100,12 +1199,21 @@ async function fetchCatalog() {
     for (const provider of providerCatalog) {
       const option = document.createElement('option');
       option.value = provider.id;
-      option.textContent = provider.name;
+      option.textContent = provider.ready === false ? `${provider.name} ⚠` : provider.name;
       providerSel.appendChild(option);
     }
+    const saved = modelsLoaded ? {} : loadFormSettings();
     const defaultProvider = providerForModel(data.default_model) || data.default_provider || 'gemini';
     providerSel.value = modelsLoaded && [...providerSel.options].some(o => o.value === previousProvider) ? previousProvider : defaultProvider;
-    renderModelOptions(modelsLoaded ? null : data.default_model);
+    if (saved.providerSelect && [...providerSel.options].some(o => o.value === saved.providerSelect)) providerSel.value = saved.providerSelect;
+    renderModelOptions(modelsLoaded ? null : (saved.modelSelect || data.default_model));
+    if (!modelsLoaded) {
+      for (const id of ['pdfSelect', 'modeSelect', 'targetLang', 'promptStyleSelect', 'templateSelect', 'batchSize', 'dpiInput', 'extractImages', 'useSoftmask']) {
+        applySetting(saved, id);
+      }
+      updatePdfBounds();
+      updateModeControls();
+    }
     modelsLoaded = true;
   }
   renderSavedSessions(data.saved_states || []);
@@ -1119,10 +1227,11 @@ function updatePdfBounds() {
     document.getElementById('startPage').max = found.pages;
     document.getElementById('endPage').max = found.pages;
     document.getElementById('pdfMetaHint').textContent = `${found.name} has ${found.pages} total pages (${found.size_mb} MB).`;
+    document.getElementById('pdfMetaHint').className = 'hint';
   }
 }
 
-document.getElementById('pdfSelect').addEventListener('change', updatePdfBounds);
+document.getElementById('pdfSelect').addEventListener('change', () => { updatePdfBounds(); saveFormSettings(); });
 
 function setQuickPages(start, end) {
   const sel = document.getElementById('pdfSelect');
@@ -1221,9 +1330,9 @@ async function validateFormat(filename, button) {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Validation failed.');
-    alert(`${result.ok ? 'Format checks passed.' : 'Formatting problems remain.'} ${result.fixes.length} fix(es).` + (result.errors.length ? '\n' + result.errors.join('\n') : ''));
+    notify(`${filename}: ${result.ok ? 'Format checks passed.' : 'Formatting problems remain.'} ${result.fixes.length} fix(es).` + (result.errors.length ? '\n' + result.errors.join('\n') : ''), result.ok ? 'info' : 'error');
     await fetchCatalog();
-  } catch (error) { alert(error.message); }
+  } catch (error) { notify(error.message); }
   finally { button.disabled = false; }
 }
 
@@ -1247,9 +1356,24 @@ async function toggleConversion() {
 
 async function startConversion(jobType = 'conversion') {
   if (lastRunning || conversionRequestPending) return;
+  notify('');
   const pdf = document.getElementById('pdfSelect').value;
   const sPage = parseInt(document.getElementById('startPage').value, 10) || 1;
   const ePage = parseInt(document.getElementById('endPage').value, 10) || sPage;
+  if (!pdf) {
+    notify('Choose a PDF first. Copy PDFs into the pdf/ folder if the list is empty.');
+    return;
+  }
+  const found = pdfCatalog.find(p => p.name === pdf);
+  if (found && found.pages && (sPage > found.pages || ePage < sPage)) {
+    notify(`Check the page range: ${pdf} has ${found.pages} pages and "From" must not be after "To".`);
+    return;
+  }
+  const provider = selectedProvider();
+  if (jobType === 'conversion' && provider && provider.ready === false) {
+    notify(`${provider.name} is not set up yet. ${provider.setup_hint}`);
+    return;
+  }
   const payload = {
     pdf,
     pages: `${sPage}-${Math.max(sPage, ePage)}`,
@@ -1278,7 +1402,7 @@ async function startConversion(jobType = 'conversion') {
     lastRunning = true;
     lastStatus = 'starting';
   } catch (error) {
-    alert(error.message);
+    notify(error.message);
   } finally {
     conversionRequestPending = false;
     updateConversionControls();
@@ -1296,7 +1420,7 @@ async function pauseConversion() {
     if (!res.ok || !data.ok) throw new Error(data.error || 'Could not stop conversion.');
     lastStatus = 'pausing';
   } catch (error) {
-    alert(error.message);
+    notify(error.message);
   } finally {
     conversionRequestPending = false;
     updateConversionControls();
@@ -1370,10 +1494,10 @@ async function restartStudio() {
         if (status.ok && !(await status.json()).restarting) { location.reload(); return; }
       } catch (error) {}
       if (Date.now() < deadline) setTimeout(check, 1000);
-      else { button.disabled = false; alert('Restart timed out. Start the services manually.'); }
+      else { button.disabled = false; notify('Restart timed out. Start the services manually.'); }
     };
     setTimeout(check, 1000);
-  } catch (error) { button.disabled = false; alert(error.message); }
+  } catch (error) { button.disabled = false; notify(error.message); }
 }
 
 fetchCatalog();

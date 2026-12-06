@@ -350,13 +350,17 @@ def default_provider_id() -> str:
 
 def provider_info(provider_id: str) -> dict[str, Any]:
     cls = PROVIDER_CLASSES[normalize_provider_id(provider_id)]
+    default_model = os.getenv(cls.model_env, cls.default_model).strip() or cls.default_model
+    setup_problem = missing_credentials_message(cls.default_model)
     return {
         "id": cls.id,
         "name": cls.display_name,
         "api_key_env": cls.api_key_env,
-        "default_model": (os.getenv(cls.model_env, cls.default_model).strip() or cls.default_model),
+        "default_model": default_model,
         "models": [{"id": model, "name": name} for model, name in cls.model_options],
         "pricing_url": cls.pricing_url,
+        "ready": setup_problem is None,
+        "setup_hint": setup_problem or "",
     }
 
 

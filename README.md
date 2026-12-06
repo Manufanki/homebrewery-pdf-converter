@@ -57,7 +57,9 @@ The Web Studio opens at `http://127.0.0.1:8050`. You can also apply the **Erebor
 
 **Prompt Style** defaults to **Generic PDF**. Choose **Adventures in Middle-earth** for additional guidance on its note/sidebar layouts and continuity when a note interrupts prose across page or batch boundaries. Prompt style affects the AI instructions; the visual design template only affects the generated document's CSS metadata. Profile-specific batches use separate caches, while existing profile-less caches remain compatible with Generic.
 
-The **Force** checkbox beside **Start Conversion** ignores cached batches and regenerates the selected pages; leave it unchecked to resume using saved batches. Force can incur additional API usage. While a job runs, the button becomes **Stop Conversion**, then **Stopping...** until the current request or processing step finishes and completed work is saved.
+The **Regenerate already converted pages** checkbox above **Start Conversion** ignores cached batches and regenerates the selected pages; leave it unchecked to resume using saved batches. Regenerating can incur additional API usage.
+
+The form is grouped into PDF and pages, Output, AI Model and Artwork. The Studio remembers your last choices (PDF, mode, language, styles, provider, model, batch settings) in the browser. A provider without credentials is marked with ⚠ and explains what to set; **Reload** re-reads the `pdf/` folder, `.env` and templates without restarting. Missing PDFs, an invalid page range or a provider that is not set up are reported directly under the Start button instead of in a pop-up, and **Target Language** is disabled in Convert-only mode. Batch size and snapshot DPI are under **Advanced**. While a job runs, the button becomes **Stop Conversion**, then **Stopping...** until the current request or processing step finishes and completed work is saved.
 
 ### Interactive Console & CLI Flags
 
