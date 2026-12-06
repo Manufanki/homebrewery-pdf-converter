@@ -93,6 +93,19 @@ class ProviderRoutingTests(unittest.TestCase):
             self.assertIsNone(missing_credentials_message("claude-opus-5-5"))
             self.assertIn("GEMINI_API_KEY", missing_credentials_message("gemini-3.6-flash"))
 
+    def test_ant_sign_in_on_windows_counts_as_credentials(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as appdata:
+            env = {"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "", "ANTHROPIC_PROFILE": "",
+                   "ANTHROPIC_CONFIG_DIR": "", "XDG_CONFIG_HOME": appdata, "APPDATA": appdata}
+            with patch.dict("os.environ", env):
+                self.assertIn("ant auth login", missing_credentials_message("claude-opus-5-5"))
+                os.makedirs(os.path.join(appdata, "Anthropic", "credentials"))
+                open(os.path.join(appdata, "Anthropic", "credentials", "default.json"), "w").close()
+                self.assertIsNone(missing_credentials_message("claude-opus-5-5"))
+
     def test_router_wraps_raw_gemini_client(self):
         router = ProviderRouter.wrap(SimpleNamespace(models=None))
         self.assertIsInstance(router.for_model("gemini-3.6-flash"), GeminiProvider)

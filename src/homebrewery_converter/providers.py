@@ -381,11 +381,14 @@ def missing_credentials_message(model: str) -> str | None:
         return None
     if os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("ANTHROPIC_PROFILE"):
         return None
-    # `ant auth login` stores a profile the SDK reads without any env var.
-    config_home = os.getenv("ANTHROPIC_CONFIG_DIR") or os.path.join(
-        os.getenv("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "anthropic"
-    )
-    if os.path.isdir(config_home):
+    # `ant auth login` stores a profile the SDK reads without any env var
+    # (~/.config/anthropic, or %APPDATA%\Anthropic on Windows).
+    candidates = [
+        os.getenv("ANTHROPIC_CONFIG_DIR"),
+        os.path.join(os.getenv("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "anthropic"),
+        os.path.join(os.getenv("APPDATA"), "Anthropic") if os.getenv("APPDATA") else None,
+    ]
+    if any(path and os.path.isfile(os.path.join(path, "credentials", "default.json")) for path in candidates):
         return None
     return (
         "Sign in with `ant auth login` or set ANTHROPIC_API_KEY in .env before converting with Claude; "
