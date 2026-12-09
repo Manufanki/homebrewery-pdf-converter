@@ -4,18 +4,26 @@ import json
 import os
 import time
 from typing import Any, Callable
-import httpx
-
-from google import genai
-from google.genai import types
-
 from .extractor import PageContent
 from .postprocess import verify_batch_translation_completeness
 from .prompts import OUTPUT_SCHEMA, get_system_prompt
+from .providers import (
+    PROVIDER_CLASSES,
+    GEMINI_DEFAULT_FALLBACK_MODELS,
+    GEMINI_DEFAULT_MODEL,
+    GEMINI_MODEL_OPTIONS,
+    CLAUDE_MODEL_OPTIONS,
+    GenerationRequest,
+    ImagePart,
+    ProviderError,
+    ProviderRouter,
+    default_model_for_provider,
+    provider_id_for_model,
+)
 
 
-TRANSIENT_CODES = {429, 500, 502, 503, 504}
-OVERLOAD_CODES = {500, 502, 503, 504}
+TRANSIENT_CODES = {429, 500, 502, 503, 504, 529}
+OVERLOAD_CODES = {500, 502, 503, 504, 529}
 MODEL_NOT_FOUND_CODES = {404}
 OVERLOAD_KEYWORDS = (
     "unavailable",
@@ -42,24 +50,13 @@ QUOTA_KEYWORDS = (
     "too many requests",
     "billing",
     "limit exceeded",
+    "credit balance",
 )
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_FALLBACK_MODELS = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-2.5-flash-lite",
-    "gemini-3.8-flash",
-)
-MODEL_OPTIONS = (
-    ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
-    ("gemini-3.6-flash", "Gemini 3.6 Flash"),
-    ("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite"),
-    ("gemini-3-flash-preview", "Gemini 3 Flash (preview)"),
-    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite"),
-    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-)
+# Quota failures that waiting a minute cannot fix: skip the model for the session.
+HARD_QUOTA_MARKERS = ("per day", "per_day", "perday", "daily", "rpd", "tpd", "credit balance", "spend limit")
+DEFAULT_MODEL = GEMINI_DEFAULT_MODEL
+DEFAULT_FALLBACK_MODELS = GEMINI_DEFAULT_FALLBACK_MODELS
+MODEL_OPTIONS = GEMINI_MODEL_OPTIONS + CLAUDE_MODEL_OPTIONS
 DEPRECATED_MODEL_ALIASES = {
     "gemini-2.5-flash": "gemini-3.8-flash",
     "models/gemini-2.5-flash": "gemini-3.8-flash",
@@ -71,7 +68,7 @@ DEPRECATED_MODEL_ALIASES = {
 def normalize_model_name(model: str | None) -> str:
     cleaned = (model or "").strip()
     if not cleaned:
-        return os.getenv("GEMINI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+        return default_model_for_provider()
     if cleaned in DEPRECATED_MODEL_ALIASES:
         env_default = os.getenv("GEMINI_MODEL", DEFAULT_MODEL).strip()
         if env_default and env_default not in DEPRECATED_MODEL_ALIASES:
@@ -111,15 +108,20 @@ class BatchQualityError(RuntimeError):
     pass
 
 
+def _env_seconds(suffix: str, default: str) -> float:
+    """Read LLM_<suffix>, falling back to the older GEMINI_<suffix> name."""
+    return float(os.getenv(f"LLM_{suffix}") or os.getenv(f"GEMINI_{suffix}") or default)
+
+
 class ModelRetryPolicy:
     def __init__(self, *, clock_fn: Callable[[], float] = time.monotonic,
                  request_timeout_seconds: float | None = None,
                  cooldown_seconds: float | None = None,
                  batch_retry_seconds: float | None = None) -> None:
         self.clock = clock_fn
-        self.request_timeout = request_timeout_seconds if request_timeout_seconds is not None else float(os.getenv("GEMINI_REQUEST_TIMEOUT_SECONDS", "300"))
-        self.cooldown = cooldown_seconds if cooldown_seconds is not None else float(os.getenv("GEMINI_MODEL_COOLDOWN_SECONDS", "60"))
-        self.batch_retry_seconds = batch_retry_seconds if batch_retry_seconds is not None else float(os.getenv("GEMINI_BATCH_RETRY_SECONDS", "900"))
+        self.request_timeout = request_timeout_seconds if request_timeout_seconds is not None else _env_seconds("REQUEST_TIMEOUT_SECONDS", "300")
+        self.cooldown = cooldown_seconds if cooldown_seconds is not None else _env_seconds("MODEL_COOLDOWN_SECONDS", "60")
+        self.batch_retry_seconds = batch_retry_seconds if batch_retry_seconds is not None else _env_seconds("BATCH_RETRY_SECONDS", "900")
         if self.request_timeout <= 0 or self.cooldown < 0 or self.batch_retry_seconds <= 0:
             raise ValueError("Retry timeouts must be positive and cooldown must be non-negative.")
         self.cooldowns: dict[str, float] = {}
@@ -173,18 +175,21 @@ def build_model_candidate_chain(
     primary_model: str,
     fallback_models: list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
+    provider_id = provider_id_for_model(primary_model)
+    provider_cls = PROVIDER_CLASSES[provider_id]
     if fallback_models is None:
-        env_fallbacks = os.getenv("GEMINI_FALLBACK_MODELS", "")
+        env_fallbacks = os.getenv(provider_cls.fallback_env, "")
         if env_fallbacks.strip():
             fallback_models = [m.strip() for m in env_fallbacks.split(",") if m.strip()]
         else:
-            fallback_models = DEFAULT_FALLBACK_MODELS
+            fallback_models = provider_cls.default_fallback_models
     chain: list[str] = []
     for candidate in (primary_model, *fallback_models):
         cleaned = (candidate or "").strip().removeprefix("models/")
-        if cleaned and cleaned not in chain:
+        # Fallbacks stay with the primary model's provider (same key, same billing).
+        if cleaned and cleaned not in chain and provider_id_for_model(cleaned) == provider_id:
             chain.append(cleaned)
-    return chain or [DEFAULT_MODEL]
+    return chain or [provider_cls.default_model]
 
 
 def _format_page_assets(page: PageContent) -> str:
@@ -196,7 +201,7 @@ def _format_page_assets(page: PageContent) -> str:
 
 
 def translate_batch(
-    client: genai.Client,
+    client: Any,
     model: str,
     pages: list[PageContent],
     glossary: dict[str, str],
@@ -244,7 +249,6 @@ def translate_batch(
         )
 
     prompt = (
-        f"{system_prompt}\n\n"
         f"{glossary_section}"
         f"PREVIOUS-BATCH CONTINUITY CONTEXT (do not repeat):\n{previous_context or '[First batch]'}\n\n"
         f"CURRENT PAGES:\n{pages_text}\n\n"
@@ -255,7 +259,7 @@ def translate_batch(
         if page.snapshot:
             contents.extend([
                 f"Visual snapshot for PDF page {page.page_number}:",
-                types.Part.from_bytes(data=page.snapshot, mime_type="image/png"),
+                ImagePart(page.snapshot, "image/png"),
             ])
         previewed_paths: set[str] = set()
         for asset in page.assets:
@@ -266,10 +270,11 @@ def translate_batch(
                 contents.extend([
                     f"Exact extracted asset preview for {asset.path} on PDF page {page.page_number}. "
                     "Match this picture to the page snapshot before choosing its placement or caption.",
-                    types.Part.from_bytes(data=preview, mime_type="image/png"),
+                    ImagePart(preview, "image/png"),
                 ])
                 previewed_paths.add(asset.path)
 
+    router = ProviderRouter.wrap(client)
     policy = retry_policy or ModelRetryPolicy()
     candidate_models = build_model_candidate_chain(model, fallback_models=fallback_models)
     if max_attempts < 1:
@@ -295,34 +300,29 @@ def translate_batch(
             policy.cooldowns[active_model] = policy.clock()
             continue
         attempts[active_model] += 1
+        provider = router.for_model(active_model)
         timeout_seconds = min(policy.request_timeout, deadline - policy.clock())
         if log_callback:
-            log_callback(f"  Gemini request: {active_model}, attempt {attempts[active_model]}/{max_attempts}, timeout {timeout_seconds:.0f}s.")
+            log_callback(f"  {provider.display_name} request: {active_model}, attempt {attempts[active_model]}/{max_attempts}, timeout {timeout_seconds:.0f}s.")
         if event_callback:
             event_callback({"status": "translating", "model": active_model})
         started = time.perf_counter()
         try:
-            response = client.models.generate_content(
-                model=active_model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=OUTPUT_SCHEMA,
-                    temperature=0.2,
-                    http_options=types.HttpOptions(
-                        timeout=max(1, round(timeout_seconds * 1000)),
-                        retry_options=types.HttpRetryOptions(attempts=1),
-                    ),
+            response = provider.generate(
+                active_model,
+                GenerationRequest(
+                    system_prompt=system_prompt,
+                    parts=contents,
+                    schema=OUTPUT_SCHEMA,
+                    timeout_seconds=timeout_seconds,
                 ),
             )
             elapsed = time.perf_counter() - started
-            if not response.text:
-                raise ValueError("Gemini returned an empty response.")
             result = json.loads(response.text)
             markdown = result.get("markdown")
             terms = result.get("glossary_terms", [])
             if not isinstance(markdown, str) or not isinstance(terms, list):
-                raise ValueError("Gemini response did not match the expected output fields.")
+                raise ValueError(f"{provider.display_name} response did not match the expected output fields.")
 
             quality_issues = verify_batch_translation_completeness(
                 [page.text for page in pages],
@@ -333,21 +333,22 @@ def translate_batch(
             if quality_issues and log_callback:
                 log_callback(f"  [!] Validation warnings (output preserved, no retry): {' | '.join(quality_issues)}")
 
-            usage_meta = getattr(response, "usage_metadata", None)
             usage_info = {
-                "prompt_tokens": int(getattr(usage_meta, "prompt_token_count", 0) or 0),
-                "cached_input_tokens": (
-                    int(getattr(usage_meta, "cached_content_token_count", 0) or 0)
-                    if usage_meta is not None
-                    else None
-                ),
-                "output_tokens": int(getattr(usage_meta, "candidates_token_count", 0) or 0),
-                "total_tokens": int(getattr(usage_meta, "total_token_count", 0) or 0),
+                "prompt_tokens": response.prompt_tokens,
+                "cached_input_tokens": response.cached_input_tokens,
+                "output_tokens": response.output_tokens,
+                "total_tokens": response.total_tokens or response.prompt_tokens + response.output_tokens,
                 "elapsed_seconds": round(elapsed, 2),
                 "model_used": active_model,
+                "provider": provider.id,
             }
-            if usage_info["total_tokens"] == 0 and (usage_info["prompt_tokens"] or usage_info["output_tokens"]):
-                usage_info["total_tokens"] = usage_info["prompt_tokens"] + usage_info["output_tokens"]
+            if response.details.get("cache_write_tokens"):
+                usage_info["cache_write_tokens"] = response.details["cache_write_tokens"]
+            served_by = response.details.get("served_by")
+            if served_by and served_by != active_model:
+                usage_info["served_by"] = served_by
+                if log_callback:
+                    log_callback(f"  [!] {active_model} declined; {served_by} answered via server-side fallback.")
 
             result["markdown"] = markdown
             result["original_markdown"] = markdown
@@ -362,10 +363,12 @@ def translate_batch(
             code, error_text = _extract_error_code_and_text(error)
             is_quota = is_quota_or_token_limit_error(error)
             is_not_found = is_model_not_found_or_deprecated_error(error)
-            is_timeout = isinstance(error, (TimeoutError, httpx.TimeoutException)) or code == 504
-            is_overload = is_overload_or_unavailable_error(error) or isinstance(error, httpx.TransportError)
+            is_timeout = provider.is_timeout_error(error) or code == 504
+            is_overload = (is_overload_or_unavailable_error(error) or provider.is_transport_error(error)) and not is_timeout
             lowered = error_text.lower()
-            hard_quota = is_quota and any(marker in lowered for marker in ("per day", "per_day", "perday", "daily", "rpd", "tpd"))
+            hard_quota = is_quota and any(marker in lowered for marker in HARD_QUOTA_MARKERS)
+            if isinstance(error, ProviderError):
+                raise
             if not (is_quota or is_not_found or is_timeout or is_overload):
                 raise
             reason = (
@@ -378,9 +381,9 @@ def translate_batch(
                 else "overload"
             )
             retry_after = 0.0
-            headers = getattr(getattr(error, "response", None), "headers", {})
+            headers = getattr(getattr(error, "response", None), "headers", None) or {}
             try:
-                retry_after = float(headers.get("Retry-After", 0))
+                retry_after = float(headers.get("Retry-After", 0) or headers.get("retry-after", 0) or 0)
             except (ValueError, TypeError):
                 pass
             policy.fail(active_model, reason, permanent=hard_quota or is_not_found, retry_after=retry_after)
@@ -404,6 +407,6 @@ def translate_batch(
     else:
         error_class = ServiceOverloadError
     raise error_class(
-        f"No eligible Gemini model succeeded within the retry budget. Model failures: {policy.last_failures}.",
+        f"No eligible {PROVIDER_CLASSES[provider_id_for_model(model)].display_name} model succeeded within the retry budget. Model failures: {policy.last_failures}.",
         original_error=last_error,
     ) from last_error
